@@ -1,7 +1,7 @@
 
 import { upsertContact, upsertContactsBulk, normalizeJid } from '../../crm/sync.js';
 import { createClient } from '@supabase/supabase-js';
-import getRedisClient from '../redisClient.js';
+import getRedisClient from '../../redisClient.js';
 
 const supabase = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_KEY);
 const presenceDebounce = new Map();
