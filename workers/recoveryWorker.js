@@ -227,7 +227,9 @@ const runRecoveryCheck = async () => {
         }
 
         if (!pendingMessages?.length && !failedMessages?.length) {
-            console.log(`✅ [WATCHDOG] Varredura concluída. Nenhuma mensagem perdida detectada.`);
+            // Silenciado conforme pedido do usuário para não poluir os logs do Render
+            // console.log(`✅ [WATCHDOG] Varredura concluída. Nenhuma mensagem perdida detectada.`);
+            return;
         }
 
     } catch (e) {

@@ -19,6 +19,7 @@ import { startAgendaWorker } from './workers/agendaWorker.js';
 import { startRetentionWorker } from './workers/retentionWorker.js';
 import { startRecoveryWatchdog } from './workers/recoveryWorker.js';
 import { startSupervisorWorker } from './workers/supervisorWorker.js';
+import { startGuardianWorker } from './services/scheduler/guardianWorker.js'; // NOVO: Wancora Guardian
 import { errorHandler } from './middleware/errorHandler.js'; // NOVO: Middleware
 import { apiLimiter as redisApiLimiter } from './middleware/limiter.js'; // [SECURITY PATCH] Redis Rate Limiter
 
@@ -218,6 +219,7 @@ app.listen(PORT, '0.0.0.0', () => {
             startRetentionWorker(); 
             startRecoveryWatchdog(); // 🛡️ Anti-Vácuo: detecta e recupera mensagens perdidas
             startSupervisorWorker(); // 🤖 Relatórios de status via WhatsApp para o admin
+            startGuardianWorker(); // 👁️ Wancora Guardian: Monitora Baileys e Gemini API
         }
     }, 2000);
 });

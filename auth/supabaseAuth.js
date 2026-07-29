@@ -115,6 +115,19 @@ const flushToDB = async (sessionId) => {
         }
     } catch (e) {
         console.error(`❌ [AUTH DB] Erro no Lote da sessão ${sessionId}:`, e.message);
+        
+        // 🛡️ PROTEÇÃO CONTRA SESSÃO FANTASMA (vácuo)
+        // Se a instância foi deletada do Supabase, ele recusa as novas chaves com erro de foreign key.
+        // Se isso acontecer, matamos a sessão imediatamente na memória para não desincronizar silenciosamente.
+        if (e.message && (e.message.includes('foreign key constraint') || e.message.includes('violates foreign key'))) {
+            console.error(`💀 [AUTH DB] Instância ${sessionId} não existe mais no banco. Destruindo Sessão Zumbi em Memória!`);
+            import('../services/baileys/connection.js')
+                .then(({ killSession }) => {
+                    killSession(sessionId);
+                })
+                .catch(err => console.error('Erro ao importar killSession:', err));
+        }
+
         // Em caso de erro, devolve as chaves para a fila de escrita para tentar novamente
         // (Mas apenas se elas não foram sobrescritas por novas escritas)
     } finally {

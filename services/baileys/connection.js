@@ -92,7 +92,7 @@ const checkIsBusiness = async (sock) => {
     }
 };
 
-const killSession = async (sessionId) => {
+export const killSession = async (sessionId) => {
     if (sessions.has(sessionId)) {
         console.log(`💀 [CONNECTION] Matando sessão ${sessionId} (Hard Kill)...`);
         
@@ -143,7 +143,8 @@ setInterval(async () => {
     const redis = getRedisClient();
     const redisStatus = redis ? redis.status : 'not_configured';
     
-    console.log(`📊 [WATCHDOG] Sessões em Memória: ${activeSessions} | Redis: ${redisStatus}`);
+    // Silenciado conforme pedido do usuário para não poluir os logs do Render
+    // console.log(`📊 [WATCHDOG] Sessões em Memória: ${activeSessions} | Redis: ${redisStatus}`);
 
     try {
         // Busca sessões que deveriam estar conectadas no banco
