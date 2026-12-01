@@ -1,7 +1,9 @@
 import { google } from 'googleapis';
 import { createClient } from "@supabase/supabase-js";
 
-const supabase = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_KEY);
+const supabase = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_KEY, {
+    auth: { persistSession: false }
+});
 
 /**
  * Retorna um cliente autenticado do Google Drive para a empresa
@@ -20,8 +22,8 @@ export const getDriveClient = async (companyId) => {
         }
 
         const oauth2Client = new google.auth.OAuth2(
-            process.env.GOOGLE_DRIVE_CLIENT_ID,
-            process.env.GOOGLE_DRIVE_CLIENT_SECRET
+            process.env.GOOGLE_CLIENT_ID || process.env.GOOGLE_DRIVE_CLIENT_ID,
+            process.env.GOOGLE_CLIENT_SECRET || process.env.GOOGLE_DRIVE_CLIENT_SECRET
         );
 
         oauth2Client.setCredentials({

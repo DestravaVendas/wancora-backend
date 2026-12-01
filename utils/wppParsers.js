@@ -10,36 +10,23 @@ export const normalizeJid = (jid) => {
     // Se for broadcast de status
     if (jidStr === 'status@broadcast') return jidStr;
     
-    // Separa o JID de sufixos de dispositivo (Ex: :12)
-    // Formato padrão Baileys: 55119999@s.whatsapp.net:12
-    const parts = jidStr.split(':');
-    const userDomain = parts[0]; // Pega tudo antes do :
-    
-    // Se já contém o domínio correto
-    if (userDomain.includes('@g.us')) {
-        return userDomain.split('@')[0] + '@g.us';
-    }
-    
-    if (userDomain.includes('@s.whatsapp.net')) {
-        return userDomain.split('@')[0] + '@s.whatsapp.net';
-    }
-    
-    if (userDomain.includes('@lid')) {
-         return userDomain.split('@')[0] + '@lid';
-    }
-    
-    if (userDomain.includes('@newsletter')) {
-        return userDomain;
+    // Trata JIDs com '@' (Ex: 55119999:12@s.whatsapp.net ou 55119999@s.whatsapp.net:12)
+    if (jidStr.includes('@')) {
+        const [rawUser, rawDomain] = jidStr.split('@');
+        const user = rawUser.split(':')[0];
+        const domain = (rawDomain || '').split(':')[0];
+
+        if (domain === 'g.us' || domain === 's.whatsapp.net' || domain === 'lid' || domain === 'newsletter') {
+            return `${user}@${domain}`;
+        }
+        return `${user}@${domain}`;
     }
 
     // FIX CRÍTICO: Se não tem @ e parece um número, adiciona o domínio padrão
     // Isso impede o erro "jidDecode undefined" no Baileys
-    if (!jidStr.includes('@')) {
-        const cleanNumber = jidStr.replace(/\D/g, '');
-        // Validação mínima de comprimento (DDI + DDD + Num > 8 digitos)
-        if (cleanNumber.length > 5) { 
-            return `${cleanNumber}@s.whatsapp.net`;
-        }
+    const cleanNumber = jidStr.split(':')[0].replace(/\D/g, '');
+    if (cleanNumber.length > 5) { 
+        return `${cleanNumber}@s.whatsapp.net`;
     }
 
     return jidStr; // Fallback se não bater padrões
@@ -47,23 +34,24 @@ export const normalizeJid = (jid) => {
 
 // Desenrola mensagens complexas (ViewOnce, Ephemeral, Edited, DocumentWithCaption)
 export const unwrapMessage = (msg) => {
-    if (!msg.message) return msg;
+    if (!msg?.message) return msg;
     let content = msg.message;
     
-    if (content.ephemeralMessage) content = content.ephemeralMessage.message;
-    if (content.viewOnceMessage) content = content.viewOnceMessage.message;
-    if (content.viewOnceMessageV2) content = content.viewOnceMessageV2.message;
+    if (content?.ephemeralMessage?.message) content = content.ephemeralMessage.message;
+    if (content?.viewOnceMessage?.message) content = content.viewOnceMessage.message;
+    if (content?.viewOnceMessageV2?.message) content = content.viewOnceMessageV2.message;
+    if (content?.viewOnceMessageV2Extension?.message) content = content.viewOnceMessageV2Extension.message;
     
     // Suporte a Documento com Legenda (Aninhamento específico do Baileys/WA)
-    if (content.documentWithCaptionMessage) {
+    if (content?.documentWithCaptionMessage?.message) {
         content = content.documentWithCaptionMessage.message;
     }
     
-    if (content.editedMessage) {
-        content = content.editedMessage.message?.protocolMessage?.editedMessage || content.editedMessage.message;
+    if (content?.editedMessage) {
+        content = content.editedMessage.message?.protocolMessage?.editedMessage || content.editedMessage.message || content;
     }
     
-    return { ...msg, message: content };
+    return { ...msg, message: content || msg.message };
 };
 
 // Extrai o texto legível de qualquer tipo de mensagem
@@ -73,6 +61,15 @@ export const getBody = (msg) => {
     // Texto Puro
     if (msg.conversation) return msg.conversation;
     if (msg.extendedTextMessage?.text) return msg.extendedTextMessage.text;
+
+    // Respostas de Botões / Listas / Interativos
+    if (msg.buttonsResponseMessage?.selectedDisplayText) return msg.buttonsResponseMessage.selectedDisplayText;
+    if (msg.listResponseMessage?.title) return msg.listResponseMessage.title;
+    if (msg.templateButtonReplyMessage?.selectedDisplayText) return msg.templateButtonReplyMessage.selectedDisplayText;
+    if (msg.interactiveResponseMessage?.body?.text) return msg.interactiveResponseMessage.body.text;
+    if (msg.interactiveResponseMessage?.nativeFlowResponseMessage?.paramsJson) {
+        return msg.interactiveResponseMessage.nativeFlowResponseMessage.paramsJson;
+    }
     
     // Legendas de Mídia
     if (msg.imageMessage?.caption) return msg.imageMessage.caption;

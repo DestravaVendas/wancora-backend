@@ -20,6 +20,7 @@ import { createClient } from '@supabase/supabase-js';
 import { Logger } from '../utils/logger.js';
 import { aiQueue, enqueueAIAfterDebounce } from '../services/scheduler/aiQueue.js';
 import { internalProcessAI } from '../services/scheduler/sentinel.js';
+import { aiStateStore } from '../services/ai/aiStateStore.js';
 
 const supabase = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_KEY, {
     auth: { persistSession: false }
@@ -187,12 +188,14 @@ const runRecoveryCheck = async () => {
         } else if (pendingMessages && pendingMessages.length > 0) {
             const filteredPending = pendingMessages.filter(msg => {
                 const leadData = Array.isArray(msg.leads) ? msg.leads[0] : msg.leads;
-                return !leadData || leadData.bot_status !== 'off';
+                return !leadData || (leadData.bot_status !== 'off' && leadData.bot_status !== 'paused');
             });
 
             if (filteredPending.length > 0) {
                 console.log(`🔄 [WATCHDOG] ${filteredPending.length} de ${pendingMessages.length} mensagem(ns) pendente(s) válidas detectadas. Re-enfileirando...`);
                 for (const msg of filteredPending) {
+                    const pauseState = await aiStateStore.isAIPaused(msg.company_id, msg.remote_jid);
+                    if (pauseState.paused) continue;
                     await requeueMessage(msg);
                 }
             }
@@ -215,12 +218,14 @@ const runRecoveryCheck = async () => {
         } else if (failedMessages && failedMessages.length > 0) {
             const filteredFailed = failedMessages.filter(msg => {
                 const leadData = Array.isArray(msg.leads) ? msg.leads[0] : msg.leads;
-                return !leadData || leadData.bot_status !== 'off';
+                return !leadData || (leadData.bot_status !== 'off' && leadData.bot_status !== 'paused');
             });
 
             if (filteredFailed.length > 0) {
                 console.log(`🚨 [WATCHDOG] ${filteredFailed.length} de ${failedMessages.length} mensagem(ns) com falha de atendimento detectadas (>15min).`);
                 for (const msg of filteredFailed) {
+                    const pauseState = await aiStateStore.isAIPaused(msg.company_id, msg.remote_jid);
+                    if (pauseState.paused) continue;
                     await markAsFailure(msg);
                 }
             }

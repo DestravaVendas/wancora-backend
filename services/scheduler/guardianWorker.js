@@ -1,6 +1,5 @@
 import { createClient } from "@supabase/supabase-js";
 import { Logger } from "../../utils/logger.js";
-import fetch from "node-fetch";
 
 const supabase = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_KEY, {
     auth: { persistSession: false }
@@ -48,8 +47,7 @@ const checkGemini = async () => {
         
         if (data.models) {
             const models = data.models;
-            // Check gemini-1.5-flash
-            const flashModel = models.find(m => m.name === 'models/gemini-1.5-flash');
+            const flashModel = models.find(m => m.name === 'models/gemini-3.6-flash');
             if (flashModel && flashModel.name) {
                  await insertAlert(
                     'google',
@@ -73,7 +71,8 @@ const insertAlert = async (source, level, title, description) => {
             .eq('source', source)
             .eq('title', title)
             .eq('is_resolved', false)
-            .single();
+            .limit(1)
+            .maybeSingle();
 
         if (existing) return; // Já existe
 

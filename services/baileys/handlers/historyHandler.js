@@ -170,7 +170,8 @@ export const handleHistorySync = async ({ contacts, messages, isLatest, progress
             // Agrupar as associações por chat (JID)
             const chatLabels = new Map();
             for (const assoc of labelAssociations) {
-                if (assoc.type === 'chat' && assoc.chatId && assoc.labelId) {
+                const isChatAssoc = assoc.type === 'label_jid' || assoc.type === 'chat' || (!assoc.messageId && !!assoc.chatId);
+                if (isChatAssoc && assoc.chatId && assoc.labelId) {
                     const jid = normalizeJid(assoc.chatId);
                     if (!chatLabels.has(jid)) chatLabels.set(jid, new Set());
                     chatLabels.get(jid).add(assoc.labelId);

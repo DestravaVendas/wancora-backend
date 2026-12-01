@@ -1,11 +1,12 @@
 import { createClient } from "@supabase/supabase-js";
 import { GoogleGenAI, Type } from "@google/genai";
-import { sendMessage, markMessageAsRead, markMessageAsPlayed, sendReaction } from "../baileys/sender.js";
+import { whatsappGateway } from "../gateway/whatsappGateway.js";
+import { aiStateStore } from "../ai/aiStateStore.js";
+import { updateLeadMemoryAsync } from "../ai/memorySummarizer.js";
 import { getSessionId } from "../../controllers/whatsappController.js";
 import { scheduleMeeting, handoffAndReport, checkAvailability, searchFiles, sendFile } from "../ai/agentTools.js";
 import { Logger } from "../../utils/logger.js";
 import { buildSystemPrompt } from "../../utils/promptBuilder.js";
-import { ensureLeadExists } from "../crm/sync.js";
 import { EventEmitter } from "events";
 
 const supabase = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_KEY, {
@@ -143,9 +144,21 @@ const getAIClient = (apiKey) => {
     return aiInstances.get(apiKey);
 };
 
-const matchAgent = (content, lead, lastMsgDate, agents) => {
+const matchAgent = (content, lead, lastMsgDate, agents, leadAuth = null) => {
     if (!agents || agents.length === 0) return { agent: null, reason: 'no_agents_configured' };
     const cleanContent = content ? content.trim().toLowerCase() : '';
+
+    // 0. Override explícito de Campanha / Autorização com Agente específico
+    if (leadAuth?.authorized && leadAuth.agentId) {
+        const pinnedAgent = agents.find(a => a.id === leadAuth.agentId);
+        if (pinnedAgent) return { agent: pinnedAgent, reason: `campaign_agent_override (${leadAuth.campaignName || leadAuth.source})` };
+    }
+
+    // 0.1 Gatilho dedicado de Resposta de Campanha / Leads Autorizados
+    if (leadAuth?.authorized) {
+        const campaignAgent = agents.find(a => a.trigger_config?.type === 'campaign_reply');
+        if (campaignAgent) return { agent: campaignAgent, reason: `campaign_reply (${leadAuth.source})` };
+    }
 
     const exactMatch = agents.find(a => a.trigger_config?.type === 'keyword_exact' && a.trigger_config.keywords?.some(k => k.toLowerCase() === cleanContent));
     if (exactMatch) return { agent: exactMatch, reason: `keyword_exact: "${cleanContent}"` };
@@ -178,16 +191,31 @@ const matchAgent = (content, lead, lastMsgDate, agents) => {
 // 🛡️ NOVO GATILHO DIRETO (Sem Memory-Limit)
 // Acionada exclusivamente pelo aiWorker (BullMQ) para processamento resiliente.
 export const internalProcessAI = async (messageData) => {
-    let { whatsapp_id: id, content, remote_jid, company_id, from_me, message_type, transcription, created_at, session_id: msgSessionId } = messageData;
+    let { whatsapp_id: id, content, remote_jid, company_id, from_me, message_type, transcription, created_at, session_id: msgSessionId, push_name: pushName } = messageData;
 
-    console.log(`\n🔔 [RAIO-X SENTINEL] Processando:`, id);
+    console.log(`\n🔔 [RAIO-X SENTINEL — PISTA 1 CEGA] Processando:`, id);
+
+    // 🛡️ [TRAVA HUMANA IMEDIATA + CIRCUIT-BREAKER API KEY] Checa Redis ANTES de qualquer processamento
+    const [initialPause, keyBroken] = await Promise.all([
+        aiStateStore.isAIPaused(company_id, remote_jid),
+        aiStateStore.isKeyInvalid(company_id)
+    ]);
+    if (initialPause.paused) {
+        console.log(`   ⏸️ [SENTINEL] IA pausada no Redis (${initialPause.reason}) para ${remote_jid}. Abortando.`);
+        return;
+    }
+    if (keyBroken) {
+        console.warn(`   🔑 [SENTINEL] Circuit-breaker ativo (API Key inválida) para empresa ${company_id}. Abortando.`);
+        return;
+    }
 
     // 🛡️ [CONCURRENCY LOCK] Impede que a IA processe o mesmo lead ao mesmo tempo
-    if (processingLock.has(remote_jid)) {
-        console.warn(`   ⚠️ [SENTINEL LOCK] O lead ${remote_jid} já está sendo processado. Lançando erro para re-enfileirar no BullMQ.`);
+    const originalLockJid = remote_jid;
+    if (processingLock.has(originalLockJid)) {
+        console.warn(`   ⚠️ [SENTINEL LOCK] O lead ${originalLockJid} já está sendo processado. Lançando erro para re-enfileirar no BullMQ.`);
         throw new Error('CONCURRENCY_LOCK');
     }
-    processingLock.add(remote_jid);
+    processingLock.add(originalLockJid);
 
     try {
         // O [TIME GUARDIAN] foi movido mais para baixo após sabermos qual agente deu match.
@@ -247,83 +275,48 @@ export const internalProcessAI = async (messageData) => {
         }
     }
 
+    const contactKey = aiStateStore.normalizeContactKey(remote_jid);
     const phone = searchPhone;
-    console.log(`   🔍 Buscando Lead: ${phone}...`);
 
-    // 🛡️ [SEGURANÇA] Busca exata para evitar match parcial de números (Ex: 123 matching 55123)
-    // Tentamos primeiro com o número completo (com DDI) e depois sem DDI se necessário
-    let { data: lead } = await supabase.from('leads')
-        .select('id, name, bot_status, owner_id, pipeline_stage_id')
-        .eq('company_id', company_id)
-        .eq('phone', phone)
-        .maybeSingle();
+    // 🧠 [PISTA 1 — ZERO LEITURA DE `messages` OU `leads` DO CHAT]
+    // Carrega em paralelo: Memória Resumida do Lead + Config/Agentes + Turnos Imediatos + Passe Whitelist/Campanha
+    const [leadMemory, companyAICfg, recentTurns, leadAuth] = await Promise.all([
+        aiStateStore.getLeadMemory(company_id, contactKey),
+        aiStateStore.getCompanyAIConfig(company_id),
+        aiStateStore.getRecentTurns(company_id, contactKey),
+        aiStateStore.getLeadAuthorization(company_id, contactKey)
+    ]);
 
-    if (!lead && phone.startsWith('55')) {
-        const phoneWithoutDDI = phone.substring(2);
-        const { data: fallbackLead } = await supabase.from('leads')
-            .select('id, name, bot_status, owner_id, pipeline_stage_id')
-            .eq('company_id', company_id)
-            .eq('phone', phoneWithoutDDI)
-            .maybeSingle();
-        lead = fallbackLead;
-    }
-
-    if (!lead) {
-        console.log(`   🆕 [SENTINEL] Lead não encontrado para ${phone}. Sincronizando de forma segura...`);
-        // Chama a função central do Wancora que possui a trava Anti-Race Condition
-        const leadId = await ensureLeadExists(`${phone}@s.whatsapp.net`, company_id, content || 'Novo Contato', remote_jid);
-        
-        if (leadId) {
-            const { data: syncedLead } = await supabase.from('leads')
-                .select('id, name, bot_status, owner_id, pipeline_stage_id')
-                .eq('id', leadId).eq('company_id', company_id).single();
-            lead = syncedLead;
-        }
-
-        if (!lead) {
-            console.log(`   ❌ Bloqueio: Lead criado e lockado por outra thread (Sync). Aguardando liberação...`);
-            // Dispara um erro intencional para a fila reprocessar depois via BullMQ
-            throw new Error('Sync Lock Ativo: Reprocessar na próxima tentativa.');
-        }
-    }
-
-    if (lead.bot_status === 'off') {
-        console.log(`   ❌ Bloqueio: Status do bot é 'off'.`);
+    // 🔒 [DEFESA EM PROFUNDIDADE — WHITELIST]
+    // Caso o modo restrito tenha sido ativado enquanto a mensagem estava no debounce
+    if ((companyAICfg.aiConfig?.listening_mode || 'open') === 'whitelist_only' && !leadAuth?.authorized) {
+        console.log(`   🔒 [SENTINEL - WHITELIST] Bloqueio: Contato ${contactKey} sem passe ativo no modo restrito.`);
         return;
     }
 
-    console.log(`   ✅ Lead Validado: ${lead.name}`);
+    const resolvedLeadName = leadMemory.leadName || pushName || phone || 'Cliente';
+    const lead = {
+        id: messageData.lead_id || null,
+        name: resolvedLeadName,
+        owner_id: null,
+        pipeline_stage_id: null
+    };
+
+    console.log(`   🧠 [MEMÓRIA] Contato: ${resolvedLeadName} (${contactKey}) | Resumo: ${leadMemory.summary ? 'SIM' : 'NOVO'}`);
 
     let userMessage = content;
     let activeTranscription = transcription;
 
+    // Busca transcrição APENAS no Redis (nunca lê tabela `messages`)
     if ((message_type === 'audio' || message_type === 'ptt') && !activeTranscription) {
-        console.log(`   🎙️ [SENTINEL] Áudio sem transcrição no payload. Consultando banco para verificar transcrição recente de ${id}...`);
-        try {
-            const { data: currentMsg } = await supabase
-                .from('messages')
-                .select('transcription')
-                .eq('whatsapp_id', id)
-                .eq('company_id', company_id)
-                .maybeSingle();
-            if (currentMsg?.transcription) {
-                activeTranscription = currentMsg.transcription;
-                console.log(`   🎙️ [SENTINEL] Transcrição recente encontrada no banco de dados: "${activeTranscription}"`);
-            }
-        } catch (dbErr) {
-            console.error(`   ❌ [SENTINEL] Erro ao consultar transcrição recente no banco:`, dbErr.message);
-        }
+        activeTranscription = await aiStateStore.getTranscript(id);
     }
 
-    if ((message_type === 'audio' || message_type === 'ptt') && activeTranscription) {
+    if ((message_type === 'audio' || message_type === 'ptt') && activeTranscription && !String(userMessage || '').includes('[Áudio Transcrito]')) {
         userMessage = `[Áudio Transcrito]: ${activeTranscription}`;
-    } else if ((message_type === 'audio' || message_type === 'ptt') && !activeTranscription) {
-        // 🛡️ [ANTI-VÁCUO DE ÁUDIO] Transcrição ainda não chegou (race condition com pipeline async)
-        // ou o Vertex/Gemini estava com rate limit. A IA recebe um placeholder e responde
-        // com empatia em vez de deixar o lead sem resposta.
+    } else if ((message_type === 'audio' || message_type === 'ptt') && !activeTranscription && !String(userMessage || '').trim()) {
         userMessage = `[O cliente enviou um áudio. A transcrição não está disponível no momento. Responda empaticamente pedindo que reenvie ou explique por texto.]`;
-        console.log(`   🎙️ [SENTINEL] Áudio sem transcrição (msg ${id}). Usando placeholder empático.`);
-    } else if (message_type === 'image') {
+    } else if (message_type === 'image' && !userMessage) {
         userMessage = `[Imagem Enviada pelo Usuário]`;
     }
 
@@ -332,21 +325,31 @@ export const internalProcessAI = async (messageData) => {
         return;
     }
 
-    const [agentsRes, companyRes, historyRes] = await Promise.all([
-        supabase.from('agents').select('*').eq('company_id', company_id).eq('is_active', true),
-        supabase.from('companies').select('ai_config').eq('id', company_id).single(),
-        supabase.from('messages').select('content, from_me, message_type, transcription, created_at').eq('company_id', company_id).eq('session_id', msgSessionId).eq('remote_jid', remote_jid).eq('from_me', false).neq('whatsapp_id', id).order('created_at', { ascending: false }).limit(1).maybeSingle()
-    ]);
-
-    // 🛡️ Filtra agentes vinculados a instâncias específicas (se configurado), sem quebrar globais
-    const activeAgents = (agentsRes.data || []).filter(a => {
+    // 🛡️ Filtra agentes vinculados a instâncias específicas (usando cache Redis)
+    const activeAgents = (companyAICfg.agents || []).filter(a => {
         if (!a.instance_ids || a.instance_ids.length === 0) return true;
         return a.instance_ids.includes(msgSessionId);
     });
-    const lastMsgDate = historyRes.data?.created_at || null;
-    const companyConfig = companyRes.data?.ai_config;
+    const lastMsgDate = leadMemory.lastInteractionAt || null;
+    const companyConfig = companyAICfg.aiConfig;
 
-    const { agent, reason } = matchAgent(userMessage, lead, lastMsgDate, activeAgents);
+    // Se houver algum agente com gatilho `pipeline_stage`, consulta apenas `pipeline_stage_id` (leve)
+    const hasStageTrigger = activeAgents.some(a => a.trigger_config?.type === 'pipeline_stage');
+    if (hasStageTrigger) {
+        const { data: stageRow } = await supabase
+            .from('leads')
+            .select('id, pipeline_stage_id, owner_id')
+            .eq('company_id', company_id)
+            .eq('phone', phone)
+            .maybeSingle();
+        if (stageRow) {
+            lead.id = stageRow.id;
+            lead.pipeline_stage_id = stageRow.pipeline_stage_id;
+            lead.owner_id = stageRow.owner_id;
+        }
+    }
+
+    const { agent, reason } = matchAgent(userMessage, lead, lastMsgDate, activeAgents, leadAuth);
     if (!agent) {
         console.log("   ❌ Bloqueio: Nenhum agente deu Match.");
         return;
@@ -381,51 +384,31 @@ export const internalProcessAI = async (messageData) => {
         }
 
 
-        // 🛡️ MODEL SELECTOR: Usa modelo configurado pela empresa, com fallback para o
-        // modelo estável de produção. Modelos -preview são PROIBIDOS em produção.
-        const STABLE_DEFAULT_MODEL = 'gemini-3.5-flash'; // Modelo atual de altíssima performance e velocidade
-        const PREVIEW_PATTERN = /preview/i;
-        let activeModel = STABLE_DEFAULT_MODEL;
-        
-        if (companyConfig?.model && !PREVIEW_PATTERN.test(companyConfig.model)) {
-            // Fix backward compatibility: Migra automaticamente versões antigas descontinuadas (1.5, 2.0)
-            const oldModels = ['gemini-1.5-flash', 'gemini-2.0-flash', 'gemini-1.5-pro', 'gemini-2.0-pro'];
-            activeModel = oldModels.includes(companyConfig.model) ? STABLE_DEFAULT_MODEL : companyConfig.model;
-        }
+        // 🛡️ MODEL SELECTOR POR NÍVEL DO AGENTE (Custo × Benefício — Stable Nov/2026)
+        // Prioridade: agent.model (se válido) > default por nível (junior/pleno/senior) > companyConfig.model
+        const MODEL_BY_LEVEL = {
+            junior: 'gemini-3.5-flash-lite',
+            pleno: 'gemini-3.6-flash',
+            senior: 'gemini-3.8-flash'
+        };
+        const INVALID_OR_DEPRECATED = /preview|gemini-1\.5|gemini-2\.0|gemini-2\.5/i;
+        const pickValidModel = (m) => (m && !INVALID_OR_DEPRECATED.test(m) ? m : null);
+
+        const levelDefault = MODEL_BY_LEVEL[agent.level] || 'gemini-3.6-flash';
+        let activeModel = pickValidModel(agent.model) || levelDefault || pickValidModel(companyConfig?.model) || 'gemini-3.6-flash';
+        const fallbackLiteModel = activeModel === 'gemini-3.5-flash-lite' ? 'gemini-3.1-flash-lite' : 'gemini-3.5-flash-lite';
 
         const ai = getAIClient(activeApiKey);
         if (!ai) return;
 
-        // 🛡️ MEMÓRIA DE CURTO PRAZO: Busca as últimas 10 mensagens para contexto
-        const contextLimit = 10;
-        const { data: chatHistoryData } = await supabase
-            .from('messages')
-            .select('content, from_me, message_type, transcription')
-            .eq('company_id', company_id)
-            .eq('session_id', msgSessionId)
-            .eq('remote_jid', remote_jid)
-            .neq('whatsapp_id', id)
-            .order('created_at', { ascending: false })
-            .limit(contextLimit);
-
+        // 🧠 [MEMÓRIA DE TURNOS IMEDIATOS NO REDIS] — ZERO leitura da tabela `messages`
         let chatHistory = [];
-        if (chatHistoryData && chatHistoryData.length > 0) {
-            // Mapeia e inverte para ordem cronológica
-            const rawHistory = chatHistoryData.reverse().map(m => {
-                let txt = m.content || "";
-                if ((m.message_type === 'audio' || m.message_type === 'ptt') && m.transcription) {
-                    txt = `[Áudio]: ${m.transcription}`;
-                }
-                return {
-                    role: m.from_me ? 'model' : 'user',
-                    parts: [{ text: txt }]
-                };
-            });
-
-            // Encontra o índice da primeira mensagem que é 'user'
+        if (recentTurns && recentTurns.length > 0) {
+            const rawHistory = recentTurns.map(t => ({
+                role: t.role === 'model' ? 'model' : 'user',
+                parts: [{ text: t.text }]
+            }));
             const firstUserIndex = rawHistory.findIndex(msg => msg.role === 'user');
-
-            // Só adiciona ao histórico a partir desse ponto (remove os 'model' soltos no início)
             if (firstUserIndex !== -1) {
                 chatHistory = rawHistory.slice(firstUserIndex);
             }
@@ -442,8 +425,16 @@ export const internalProcessAI = async (messageData) => {
         });
         const horaCompleta = agora.toLocaleTimeString('pt-BR', { timeZone: fusoHorario });
 
-        // 🛡️ [ISOLAMENTO CRÍTICO] Instrução de Bolha: Garante que a IA saiba exatamente com quem fala
+        // 🛡️ [ISOLAMENTO CRÍTICO + MEMÓRIA RESUMIDA DO LEAD]
+        const memoryBlock = leadMemory.summary
+            ? `\n[MEMÓRIA RESUMIDA DO LEAD]\nID/Telefone: ${contactKey}\nNome: ${lead.name}\nResumo dos fatos principais: ${leadMemory.summary}`
+            : `\n[MEMÓRIA RESUMIDA DO LEAD]\nID/Telefone: ${contactKey}\nNome: ${lead.name}\nResumo: Primeiro contato registrado na memória.`;
+
         systemInstruction += `\n\n[DIRETRIZ DE ISOLAMENTO]\nVocê está em uma conversa PRIVADA e ISOLADA com o cliente "${lead.name}".\nNUNCA mencione outros clientes ou misture contextos.\nTrate esta conversa como uma bolha única.`;
+        systemInstruction += memoryBlock;
+        if (leadAuth?.authorized && leadAuth.source === 'campaign' && leadAuth.offerContext) {
+            systemInstruction += `\n[CONTEXTO DA CAMPANHA ENVIADA]\nVocê acabou de abordar este lead através da campanha "${leadAuth.campaignName || 'Campanha'}".\nMensagem exata enviada no disparo: "${leadAuth.offerContext}"\nDê continuidade natural a esta oferta com base na resposta do cliente.`;
+        }
         systemInstruction += `\n[CONTEXTO ATUAL]\nCliente: ${lead.name}\nHoje é: ${dataCompleta} às ${horaCompleta}\n${filesKnowledge}`;
 
         // Libera as tools com base no nível do agente
@@ -489,8 +480,8 @@ export const internalProcessAI = async (messageData) => {
 
                     // Na 3ª tentativa, downgrade para modelo mais leve
                     if (retryCount === 2) {
-                        console.warn(`   🔄 [GEMINI] Downgrade para gemini-3.1-flash-lite por sobrecarga persistente.`);
-                        activeModel = 'gemini-3.1-flash-lite';
+                        console.warn(`   🔄 [GEMINI] Downgrade para ${fallbackLiteModel} por sobrecarga persistente.`);
+                        activeModel = fallbackLiteModel;
                     }
                     return generateWithRetry(currentContents, retryCount + 1);
                 }
@@ -508,9 +499,9 @@ export const internalProcessAI = async (messageData) => {
 
                 if (is429) {
                     // Esgotou todas as tentativas de 429: tenta fallback para modelo Lite (quota separada).
-                    if (activeModel !== 'gemini-3.1-flash-lite') {
-                        console.warn(`   🔄 [GEMINI 429] Tentando fallback para gemini-3.1-flash-lite (quota separada)...`);
-                        activeModel = 'gemini-3.1-flash-lite';
+                    if (activeModel !== fallbackLiteModel) {
+                        console.warn(`   🔄 [GEMINI 429] Tentando fallback para ${fallbackLiteModel} (quota separada)...`);
+                        activeModel = fallbackLiteModel;
                         await delay(5000); // Pausa curta antes de tentar o modelo alternativo
                         return generateWithRetry(currentContents, 0); // Reinicia contagem de retries com novo modelo
                     }
@@ -563,6 +554,30 @@ export const internalProcessAI = async (messageData) => {
                         output = await checkAvailability(company_id, safeDateArgs);
                     }
                     else if (call.name === 'schedule_meeting') {
+                        // Lazy lookup de lead.id e owner_id apenas quando a tool de agendamento é invocada
+                        if (!lead.id || !lead.owner_id) {
+                            const { data: leadRow } = await supabase
+                                .from('leads')
+                                .select('id, owner_id')
+                                .eq('company_id', company_id)
+                                .eq('phone', phone)
+                                .maybeSingle();
+                            if (leadRow) {
+                                lead.id = lead.id || leadRow.id;
+                                lead.owner_id = lead.owner_id || leadRow.owner_id;
+                            }
+                            if (!lead.owner_id) {
+                                const { data: adminProfile } = await supabase
+                                    .from('profiles')
+                                    .select('id')
+                                    .eq('company_id', company_id)
+                                    .in('role', ['owner', 'admin'])
+                                    .limit(1)
+                                    .maybeSingle();
+                                lead.owner_id = adminProfile?.id || null;
+                            }
+                        }
+
                         let finalIso = call.args.dateISO;
 
                         // Polyfill dinâmico caso a IA cometa o erro de desmembrar date e time
@@ -579,9 +594,10 @@ export const internalProcessAI = async (messageData) => {
                         output = await scheduleMeeting(company_id, lead.id, call.args.title, finalIso, call.args.description, lead.owner_id);
                     }
                     else if (call.name === 'transfer_to_human') {
+                        await aiStateStore.pauseAI(company_id, contactKey, 'ai_handoff');
                         const reportingPhones = agent.tools_config?.reporting_phones || [];
                         await handoffAndReport(company_id, lead.id, remote_jid, call.args.summary, call.args.reason, reportingPhones);
-                        console.log("   🛑 Chat transferido para humano.");
+                        console.log("   🛑 Chat transferido para humano (IA pausada no Redis).");
                         return; // Encerra a IA imediatamente, humano assumiu
                     }
                     else if (call.name === 'search_files') {
@@ -607,11 +623,15 @@ export const internalProcessAI = async (messageData) => {
             contents.push({ role: 'user', parts: toolResults });
 
             result = await generateWithRetry(contents);
+            if (!result) {
+                response = null;
+                break;
+            }
             response = result;
             functionCalls = response.functionCalls;
         }
 
-        let finalReply = response.text;
+        let finalReply = response?.text;
 
         // =========================================================================
         // 🧠 FLUXO DE COMPORTAMENTO HUMANO AVANÇADO (VISUALIZAR, PENSAR, DIGITAR E QUEBRAR)
@@ -628,8 +648,15 @@ export const internalProcessAI = async (messageData) => {
             const sessionId = msgSessionId || await getSessionId(company_id);
 
             if (sessionId) {
-                // PASSO 1: Marcar como lida ("Visualizou")
-                await markMessageAsRead(sessionId, remote_jid, id);
+                // 🛡️ Re-checa pausa humana antes de interagir (humano pode ter respondido enquanto Gemini pensava)
+                const preSendPause = await aiStateStore.isAIPaused(company_id, contactKey);
+                if (preSendPause.paused) {
+                    console.log(`   ⏸️ [SENTINEL] Humano assumiu durante geração (${preSendPause.reason}). Abortando envio.`);
+                    return;
+                }
+
+                // PASSO 1: Marcar como lida ("Visualizou") via Gateway
+                await whatsappGateway.markRead(sessionId, remote_jid, id);
                 console.log(`   👀 Visto Azul enviado. Aguardando delay humano configurado...`);
 
                 // 🛡️ [HUMANIZAÇÃO] Extração de Reação (React)
@@ -640,37 +667,32 @@ export const internalProcessAI = async (messageData) => {
                     extractedEmoji = reactMatch[1].trim();
                     finalReply = finalReply.replace(reactRegex, '').trim();
                     console.log(`   ❤️ Reação detectada: ${extractedEmoji}`);
-                    await sendReaction(sessionId, remote_jid, id, extractedEmoji);
+                    await whatsappGateway.react(sessionId, remote_jid, id, extractedEmoji);
                 }
 
                 // 🛡️ [HUMANIZAÇÃO] Atraso extra para escutar áudio + Microfone Azul
                 let listeningDelay = 0;
                 if (message_type === 'audio' || message_type === 'ptt') {
-                    if (transcription) {
-                        // Calcula o tempo que um humano levaria para ouvir o áudio (aproximado pela transcrição)
-                        listeningDelay = Math.min(Math.max(transcription.length * 60, 2000), 25000);
+                    if (activeTranscription) {
+                        listeningDelay = Math.min(Math.max(activeTranscription.length * 60, 2000), 25000);
                         console.log(`   🎧 Áudio recebido. Simulando escuta por ${Math.round(listeningDelay / 1000)}s...`);
                         await delay(listeningDelay);
                     }
                     // Marca o audio como escutado (Microfone Azul)
-                    await markMessageAsPlayed(sessionId, remote_jid, id);
+                    await whatsappGateway.markPlayed(sessionId, remote_jid, id);
                 }
 
                 // PASSO 2: Ficar "olhando/pensando" por um tempo natural antes de começar a digitar
-                // O delay inicial respeita o min/max do agente
                 const initialDelay = randomDelay(minDelay * 0.4, minDelay * 0.8);
                 await delay(initialDelay);
 
                 // PASSO 3: Quebra Inteligente de Mensagem
-                // A IA agora envia a flag [SPLIT] quando ela mesma quer dividir a mensagem em balões diferentes
                 let rawChunks = finalReply.split(/\[SPLIT\]/i).map(c => c.trim()).filter(c => c.length > 0);
 
-                // Fallback de segurança: Se a IA não obedeceu o SPLIT e gerou um bloco gigante de texto, forçamos a quebra por frase
                 if (rawChunks.length === 1 && finalReply.length > 300) {
                     rawChunks = finalReply.split(/\n\n+/).map(c => c.trim()).filter(c => c.length > 0);
                 }
 
-                // Agrupa pequenos pedaços (ex: um "Ok!") com a frase seguinte para não enviar balões minúsculos
                 let chunks = [];
                 let tempStr = "";
                 for (const c of rawChunks) {
@@ -685,7 +707,6 @@ export const internalProcessAI = async (messageData) => {
 
                 if (chunks.length === 0) chunks = [finalReply];
 
-                // Limite de sanidade: Máximo de 4 balões seguidos para evitar ser invasivo
                 if (chunks.length > 4) {
                     const limitChunks = [chunks[0]];
                     limitChunks.push(chunks.slice(1, -1).join('\n\n'));
@@ -693,34 +714,37 @@ export const internalProcessAI = async (messageData) => {
                     chunks = limitChunks.filter(c => c.length > 0);
                 }
 
-                // PASSO 4: Loop de Envio Fracionado
+                // PASSO 4: Loop de Envio Fracionado (com checagem de pausa humana antes de CADA balão)
+                const sentChunks = [];
                 for (let i = 0; i < chunks.length; i++) {
-                    const chunk = chunks[i];
+                    const chunkPause = await aiStateStore.isAIPaused(company_id, contactKey);
+                    if (chunkPause.paused) {
+                        console.log(`   ⏸️ [SENTINEL] Intervenção humana detectada no balão ${i + 1}/${chunks.length}. Abortando restante.`);
+                        break;
+                    }
 
-                    // PASSO 5: Definir o tempo do "Digitando..."
-                    // A primeira mensagem finge que está formulando a ideia
-                    // As partes seguintes digitam mais rápido com base no peso
+                    const chunk = chunks[i];
                     let typingTime = randomDelay(5000, 8000);
                     if (i > 0) {
                         typingTime = Math.min(Math.max(chunk.length * 35, 2500), 7000);
                     }
 
                     try {
-                        await sendMessage({
+                        await whatsappGateway.sendText({
                             sessionId,
+                            companyId: company_id,
                             to: remote_jid,
-                            type: 'text',
-                            content: chunk,
+                            text: chunk,
+                            origin: 'ai',
                             timingConfig: {
                                 override_typing_time: typingTime,
                                 min_delay_seconds: timing.min_delay_seconds / 4,
                                 max_delay_seconds: timing.max_delay_seconds / 4
-                            },
-                            companyId: company_id
+                            }
                         });
+                        sentChunks.push(chunk);
                         console.log(`   ✅ Parte ${i + 1}/${chunks.length} enviada! (Digitou por ${Math.round(typingTime / 1000)}s)`);
 
-                        // PASSO 6: O "respiro" natural entre enviar uma parte e começar a digitar a próxima
                         if (i < chunks.length - 1) {
                             await delay(randomDelay(1500, 3500));
                         }
@@ -729,28 +753,50 @@ export const internalProcessAI = async (messageData) => {
                     }
                 }
 
-                // ✅ [RASTREABILIDADE] Marca como processado com sucesso para o Recovery Watchdog
-                // Fire-and-forget: não bloqueia o Event Loop.
+                // 🧠 [MEMÓRIA RESUMIDA] Salva turno no Redis e atualiza resumo curto em background (zero latência)
+                if (sentChunks.length > 0) {
+                    const replyJoined = sentChunks.join('\n');
+                    await aiStateStore.appendSessionTurn(company_id, contactKey, 'user', userMessage);
+                    await aiStateStore.appendSessionTurn(company_id, contactKey, 'model', replyJoined);
+
+                    updateLeadMemoryAsync(ai, {
+                        companyId: company_id,
+                        contactKey,
+                        currentName: lead.name,
+                        previousSummary: leadMemory.summary,
+                        userMessage,
+                        assistantReply: replyJoined
+                    });
+                }
+
+                // ✅ [RASTREABILIDADE PASSIVA] Marca como processado para o Recovery Watchdog
                 supabase.from('messages')
                     .update({ ai_processed: true, ai_error: null })
                     .eq('whatsapp_id', id)
                     .eq('company_id', company_id)
-                    .then()
+                    .then(() => {})
                     .catch(() => {});
 
             } else {
-                console.log("   ❌ ERRO: Sessão não encontrada.");
+                // Ao invés de logar erro forte, lança para o BullMQ fazer retry
+                throw new Error("SESSION_NOT_FOUND");
             }
         } // Fecha if (finalReply)
 
     } catch (error) {
         console.error("\n   ❌ [ERRO CRÍTICO NA EXECUÇÃO DA IA]:", error);
 
-        const isAuthError = error.message?.includes('API key') || error.message?.includes('API_KEY_INVALID') || error.status === 400 || error.status === 403;
+        if (error.message === "SESSION_NOT_FOUND") {
+            console.log(`   ⚠️ [SENTINEL] Sessão offline/não encontrada. Reenfileirando pelo BullMQ para retry futuro...`);
+            throw error; // Repassa para o BullMQ fazer o retry automático
+        }
+
+        const isAuthError = error.message?.includes('API key') || error.message?.includes('API_KEY_INVALID') || error.status === 401 || error.status === 403;
         if (isAuthError) {
             console.error(`   ❌ [SENTINEL] Erro de autenticação crítico (API Key inválida). Pausando robôs e marcando mensagem com erro INVALID_API_KEY para empresa ${company_id}.`);
             try {
                 await Promise.all([
+                    aiStateStore.markKeyInvalid(company_id, 600),
                     supabase.from('messages')
                         .update({ ai_processed: true, ai_error: 'INVALID_API_KEY' })
                         .eq('whatsapp_id', id)
@@ -771,7 +817,10 @@ export const internalProcessAI = async (messageData) => {
             }
         }
     } finally {
-        processingLock.delete(remote_jid);
+        processingLock.delete(originalLockJid);
+        if (remote_jid !== originalLockJid) {
+            processingLock.delete(remote_jid);
+        }
     }
 };
 

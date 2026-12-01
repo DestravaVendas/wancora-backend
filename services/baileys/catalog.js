@@ -1,7 +1,7 @@
 
 import { sessions } from './connection.js';
 import { createClient } from "@supabase/supabase-js";
-import { normalizeJid } from '../crm/sync.js';
+import { normalizeJid } from '../../utils/wppParsers.js';
 
 const supabase = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_KEY, {
     auth: { persistSession: false }
@@ -11,10 +11,9 @@ export const fetchCatalog = async (sessionId, companyId) => {
     const session = sessions.get(sessionId);
     if (!session?.sock) throw new Error("Sessão desconectada.");
 
-    // FIX: Remove o sufixo de dispositivo (ex: :24) para chamadas de catálogo
-    // O Baileys sock.user?.id pode vir como '551199999999@s.whatsapp.net:2'
+    // FIX: Remove sufixo de dispositivo (ex: 55119999:24@s.whatsapp.net -> 55119999@s.whatsapp.net)
     const rawJid = session.sock.user?.id || '';
-    const myJid = rawJid.split(':')[0]; // Remove :2, :24, etc.
+    const myJid = normalizeJid(rawJid);
 
     if (!myJid || !myJid.includes('@s.whatsapp.net')) {
         throw new Error("JID da sessão inválido para catálogo.");

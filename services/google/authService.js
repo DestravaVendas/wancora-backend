@@ -1,6 +1,45 @@
 
 import { google } from 'googleapis';
+import crypto from 'crypto';
 import { createClient } from "@supabase/supabase-js";
+
+const OAUTH_STATE_TTL_MS = 15 * 60 * 1000; // 15 minutos
+
+const getStateSecret = () => {
+    const secret = process.env.INTERNAL_API_SECRET || process.env.GOOGLE_CLIENT_SECRET;
+    if (!secret) throw new Error('Segredo HMAC não configurado para OAuth state.');
+    return secret;
+};
+
+/**
+ * Assina companyId + timestamp com HMAC-SHA256 para prevenir OAuth State Forgery (CSRF/hijacking)
+ */
+export const signOAuthState = (companyId) => {
+    const payload = `${companyId}.${Date.now()}`;
+    const sig = crypto.createHmac('sha256', getStateSecret()).update(payload).digest('hex');
+    return `${payload}.${sig}`;
+};
+
+/**
+ * Verifica assinatura HMAC-SHA256 e expiração do OAuth state, retornando companyId autenticado
+ */
+export const verifyOAuthState = (state) => {
+    if (!state || typeof state !== 'string') throw new Error('State OAuth ausente.');
+    const parts = state.split('.');
+    if (parts.length !== 3) throw new Error('State OAuth malformado ou não assinado.');
+    const [companyId, tsStr, providedSig] = parts;
+    const ts = Number(tsStr);
+    if (!companyId || !Number.isFinite(ts)) throw new Error('State OAuth inválido.');
+    if (Date.now() - ts > OAUTH_STATE_TTL_MS) throw new Error('Sessão OAuth expirada. Tente conectar novamente.');
+
+    const expectedSig = crypto.createHmac('sha256', getStateSecret()).update(`${companyId}.${tsStr}`).digest('hex');
+    const a = Buffer.from(providedSig, 'utf8');
+    const b = Buffer.from(expectedSig, 'utf8');
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+        throw new Error('Assinatura do state OAuth inválida.');
+    }
+    return companyId;
+};
 
 const supabase = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_KEY, {
     auth: { persistSession: false }
@@ -31,11 +70,11 @@ const createOAuthClient = () => {
 export const generateAuthUrl = (companyId) => {
     const oauth2Client = createOAuthClient();
     
-    // state: Passamos o companyId para saber quem está autenticando no callback
+    // state assinado com HMAC-SHA256 + timestamp para impedir OAuth State Forgery
     return oauth2Client.generateAuthUrl({
         access_type: 'offline', // CRÍTICO: Garante o refresh_token
         scope: SCOPES,
-        state: companyId,
+        state: signOAuthState(companyId),
         prompt: 'consent' // Força tela de permissão para garantir refresh_token
     });
 };

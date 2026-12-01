@@ -1,22 +1,48 @@
 
 import { createClient } from "@supabase/supabase-js";
 import { campaignQueue } from "../workers/campaignQueue.js";
-import spintax from 'spintax';
 
 const supabase = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_KEY, {
     auth: { persistSession: false }
 });
 
 export const createCampaign = async (req, res) => {
-    const { companyId, name, selectedTags, message, scheduledAt } = req.body;
+    const companyId = req.user.companyId;
+    const {
+        name,
+        selectedTags,
+        message,
+        scheduledAt,
+        enableAiFollowup = false,
+        followupAgentId = null,
+        aiWindowDays = 7
+    } = req.body;
 
     // Validação básica
     if (!companyId || !name || !message || !selectedTags || !Array.isArray(selectedTags) || selectedTags.length === 0) {
         return res.status(400).json({ error: "Dados da campanha incompletos (Tags obrigatórias)." });
     }
 
+    const safeAiFollowup = Boolean(enableAiFollowup);
+    const safeWindowDays = Math.max(1, Math.min(Number(aiWindowDays) || 7, 90));
+    let safeAgentId = safeAiFollowup && followupAgentId ? String(followupAgentId) : null;
+
     try {
-        console.log(`🚀 [CAMPAIGN] Iniciando criação: "${name}" (Empresa: ${companyId})`);
+        console.log(`🚀 [CAMPAIGN] Iniciando criação: "${name}" (Empresa: ${companyId} | IA Follow-up: ${safeAiFollowup})`);
+
+        // Validação Multi-Tenant do Agente vinculado (se informado)
+        if (safeAgentId) {
+            const { data: agentRow } = await supabase
+                .from('agents')
+                .select('id')
+                .eq('id', safeAgentId)
+                .eq('company_id', companyId)
+                .maybeSingle();
+
+            if (!agentRow) {
+                return res.status(400).json({ error: "Agente de follow-up inválido ou não pertence à empresa." });
+            }
+        }
 
         // 1. Busca Leads que possuem pelo menos uma das tags (Overlaps)
         // A lógica 'overlaps' garante que se o lead tiver ['VIP', 'SP'] e selecionarmos ['VIP'], ele vem.
@@ -33,6 +59,12 @@ export const createCampaign = async (req, res) => {
             return res.status(404).json({ error: "Nenhum lead encontrado com as tags selecionadas." });
         }
 
+        // Calcula delay real para campanhas agendadas no futuro
+        const scheduledDate = scheduledAt ? new Date(scheduledAt) : new Date();
+        const delayMs = !Number.isNaN(scheduledDate.getTime())
+            ? Math.max(0, scheduledDate.getTime() - Date.now())
+            : 0;
+
         // 2. Cria Registro da Campanha (Cabeçalho)
         const { data: campaign, error: campError } = await supabase
             .from('campaigns')
@@ -41,10 +73,13 @@ export const createCampaign = async (req, res) => {
                 name,
                 message_template: message,
                 target_tags: selectedTags,
-                status: 'processing', // Já inicia processando se não for agendado
+                status: delayMs > 0 ? 'scheduled' : 'processing',
                 execution_mode: 'standard',
                 stats: { total: leads.length, processed: 0, sent: 0, failed: 0 },
-                scheduled_at: scheduledAt || new Date()
+                scheduled_at: scheduledDate,
+                enable_ai_followup: safeAiFollowup,
+                followup_agent_id: safeAgentId,
+                ai_window_days: safeWindowDays
             })
             .select()
             .single();
@@ -78,9 +113,13 @@ export const createCampaign = async (req, res) => {
                 leadId: lead.id,
                 phone: lead.phone,
                 leadName: lead.name,
-                messageTemplate: message
+                messageTemplate: message,
+                enableAiFollowup: safeAiFollowup,
+                followupAgentId: safeAgentId,
+                aiWindowDays: safeWindowDays
             },
             opts: {
+                delay: delayMs,
                 removeOnComplete: true, // Remove do Redis se der sucesso para economizar memória
                 removeOnFail: { count: 500 } // Mantém logs de falha para debug
             }

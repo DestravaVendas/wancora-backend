@@ -4,6 +4,7 @@ import crypto from 'crypto';
 import { createClient } from "@supabase/supabase-js";
 import http from 'http';
 import https from 'https';
+import { assertSafeExternalUrl } from '../../utils/urlGuard.js';
 
 const httpAgent = new http.Agent({ keepAlive: true });
 const httpsAgent = new https.Agent({ keepAlive: true });
@@ -60,11 +61,15 @@ export const dispatchWebhook = async (url, event, data, instanceId) => {
     }
 
     try {
+        // Proteção anti-SSRF antes de disparar requisição externa
+        assertSafeExternalUrl(url);
+
         // Envia o body já serializado (string) para garantir consistência com a assinatura
         // Timeout curto (3s) para não travar o processamento do Baileys
         const res = await axios.post(url, payloadString, { 
             headers, 
             timeout: 3000,
+            maxRedirects: 2,
             httpAgent,
             httpsAgent
         });
@@ -78,14 +83,19 @@ export const dispatchWebhook = async (url, event, data, instanceId) => {
     } finally {
         // Grava log no banco se tivermos o instanceId (Compliance com DATABASE_SCHEMA)
         if (instanceId) {
-            await supabase.from('webhook_logs').insert({
-                instance_id: instanceId,
-                event_type: event,
-                status: status,
-                payload: payload,
-                response_body: responseBody,
-                created_at: new Date()
-            }).catch(e => console.error("Erro ao salvar log de webhook:", e.message));
+            try {
+                const { error: logErr } = await supabase.from('webhook_logs').insert({
+                    instance_id: instanceId,
+                    event_type: event,
+                    status: status,
+                    payload: payload,
+                    response_body: responseBody,
+                    created_at: new Date()
+                });
+                if (logErr) console.error("Erro ao salvar log de webhook:", logErr.message);
+            } catch (e) {
+                console.error("Erro ao salvar log de webhook:", e.message);
+            }
         }
     }
 };

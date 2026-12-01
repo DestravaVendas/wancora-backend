@@ -22,11 +22,11 @@ const initLimiter = () => {
             points: MAX_REQUESTS_PER_MINUTE,
             duration: 60, // por 60 segundos
             blockDuration: BASE_BLOCK_DURATION,
-            insuranceLimiter: new RateLimiterRedis({
-                storeClient: redisClient,
-                keyPrefix: 'middleware_limiter_insurance',
-                points: 1, // Apenas para controle de penalidade
-                duration: 60 * 60 * 24 // 24h
+            // Fallback real em memória caso o Redis caia momentaneamente
+            insuranceLimiter: new RateLimiterMemory({
+                points: MAX_REQUESTS_PER_MINUTE,
+                duration: 60,
+                blockDuration: BASE_BLOCK_DURATION
             })
         });
     } else {

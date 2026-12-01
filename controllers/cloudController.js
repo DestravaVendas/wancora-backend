@@ -1,12 +1,14 @@
 
-import { generateAuthUrl, handleAuthCallback } from "../services/google/authService.js";
+import { generateAuthUrl, handleAuthCallback, verifyOAuthState } from "../services/google/authService.js";
 import { syncDriveFiles, uploadFile, getFileStream, getStorageQuota, createFolder, deleteFiles, searchLiveFiles, listRemoteFolder, importFilesToCache, convertDocxToHtml, emptyTrash, removeFilesFromCache, getFileBuffer } from "../services/google/driveService.js";
 import { sendMessage } from "../services/baileys/sender.js";
 import { getSessionId } from "./whatsappController.js";
 import { createClient } from "@supabase/supabase-js";
 import { Logger } from "../utils/logger.js"; // IMPORT LOGGER
 
-const supabase = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_KEY);
+const supabase = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_KEY, {
+    auth: { persistSession: false }
+});
 
 export const connectDrive = async (req, res) => {
     const companyId = req.user.companyId;
@@ -24,21 +26,23 @@ export const callbackDrive = async (req, res) => {
     const { code, state } = req.query; 
     try {
         if (!code || !state) throw new Error(`Parâmetros inválidos do Google.`);
-        const userInfo = await handleAuthCallback(code, state);
-        syncDriveFiles(state).catch(err => Logger.error('cloud', 'Initial Sync Error', { error: err.message, stack: err.stack }, state));
+        const companyId = verifyOAuthState(state);
+        const userInfo = await handleAuthCallback(code, companyId);
+        syncDriveFiles(companyId).catch(err => Logger.error('cloud', 'Initial Sync Error', { error: err.message, stack: err.stack }, companyId));
         const host = req.get('host');
         let frontendBaseUrl = (host.includes('localhost') || host.includes('127.0.0.1')) ? 'http://localhost:3000' : (process.env.FRONTEND_URL || 'https://wancora-crm.netlify.app');
         if (frontendBaseUrl.endsWith('/')) frontendBaseUrl = frontendBaseUrl.slice(0, -1);
         res.redirect(`${frontendBaseUrl}/cloud?google=success&email=${encodeURIComponent(userInfo.email)}`);
     } catch (e) {
-        Logger.error('cloud', 'Callback Auth Failed', { error: e.message, query: req.query, stack: e.stack });
-        res.status(500).send(`Erro na autenticação: ${e.message}`);
+        Logger.error('cloud', 'Callback Auth Failed', { error: e.message, stack: e.stack });
+        res.status(403).send(`Erro na autenticação: ${e.message}`);
     }
 };
 
 export const listFiles = async (req, res) => {
     const companyId = req.user.companyId;
-    const { folderId, isTrash } = req.query; 
+    const folderId = req.body?.folderId ?? req.query?.folderId;
+    const isTrash = String(req.body?.isTrash ?? req.query?.isTrash ?? 'false'); 
 
     try {
         if (isTrash === 'true') {

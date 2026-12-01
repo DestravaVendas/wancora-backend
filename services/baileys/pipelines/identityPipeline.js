@@ -96,7 +96,9 @@ class IdentityResolver {
 
                 if (contactByLid?.phone) {
                     const cleanPhone = contactByLid.phone.replace(/\D/g, '');
-                    if (cleanPhone.length >= 8) {
+                    const lidDigits = jid.split('@')[0].replace(/\D/g, '');
+                    // 🛡️ [FIX E2-01] Nunca fabricar @s.whatsapp.net a partir do próprio número do LID!
+                    if (cleanPhone.length >= 8 && cleanPhone.length <= 15 && cleanPhone !== lidDigits) {
                         resolvedJid = `${cleanPhone}@s.whatsapp.net`;
                     }
                 }

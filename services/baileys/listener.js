@@ -1,4 +1,5 @@
 import { updateSyncStatus } from '../crm/sync.js';
+import { normalizeJid } from '../../utils/wppParsers.js';
 import { handlePresenceUpdate, handleContactsUpsert } from './handlers/contactHandler.js';
 import { handleReceiptUpdate, handleMessageUpdate, handleReaction } from './handlers/messageHandler.js';
 import { handleHistorySync, resetHistoryState } from './handlers/historyHandler.js'; // Import atualizado
@@ -124,16 +125,16 @@ export const setupListeners = ({ sock, sessionId, companyId }) => {
     });
 
     sock.ev.on('labels.association', async ({ type, association }) => {
-        // Quando uma etiqueta é associada a um chat/mensagem no celular
+        // Baileys v6/v7: type é 'add' | 'remove'; association.type é 'label_jid' (chat) ou 'label_message'
         console.log(`🏷️ [LISTENER] Associação de etiqueta:`, type, association);
-        if (type === 'chat' && association.chatId && association.labelId) {
+        const isChatAssociation = association?.type === 'label_jid' || association?.type === 'chat' || (!association?.messageId && !!association?.chatId);
+        if (isChatAssociation && association?.chatId && association?.labelId) {
              try {
-                 // Busca os labels atuais
-                 const { data } = await supabase.from('contacts').select('wa_labels').eq('jid', association.chatId).eq('company_id', companyId).maybeSingle();
-                 let labels = data?.wa_labels || [];
+                 const chatJid = normalizeJid(association.chatId);
+                 const { data } = await supabase.from('contacts').select('wa_labels').eq('jid', chatJid).eq('company_id', companyId).maybeSingle();
+                 let labels = Array.isArray(data?.wa_labels) ? [...data.wa_labels] : [];
                  
-                 // Pode ser 'add' ou 'remove' (ou unassociated)
-                 const action = association.type || 'add'; 
+                 const action = type === 'remove' ? 'remove' : 'add';
                  let changed = false;
 
                  if (action === 'add' && !labels.includes(association.labelId)) {
@@ -145,7 +146,7 @@ export const setupListeners = ({ sock, sessionId, companyId }) => {
                  }
 
                  if (changed) {
-                     await supabase.from('contacts').update({ wa_labels: labels }).eq('jid', association.chatId).eq('company_id', companyId);
+                     await supabase.from('contacts').update({ wa_labels: labels }).eq('jid', chatJid).eq('company_id', companyId);
                  }
              } catch (e) {
                  console.error("❌ Erro ao salvar associação de etiqueta:", e);

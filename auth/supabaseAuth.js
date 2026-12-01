@@ -62,13 +62,14 @@ const flushToDB = async (sessionId) => {
 
     cache.isFlushing = true;
     cache.lastFlush = now;
+    let currentWrites = new Map();
     
     try {
         const rowsToUpsert = [];
         const idsToDelete = [];
         
         // Separa as chaves atuais e limpa a fila para receber as próximas
-        const currentWrites = new Map(cache.writes);
+        currentWrites = new Map(cache.writes);
         cache.writes.clear();
 
         for (const [cacheKey, value] of currentWrites.entries()) {
@@ -129,7 +130,12 @@ const flushToDB = async (sessionId) => {
         }
 
         // Em caso de erro, devolve as chaves para a fila de escrita para tentar novamente
-        // (Mas apenas se elas não foram sobrescritas por novas escritas)
+        // (apenas se não foram sobrescritas por novas escritas durante o flush)
+        for (const [k, v] of currentWrites.entries()) {
+            if (!cache.writes.has(k)) {
+                cache.writes.set(k, v);
+            }
+        }
     } finally {
         cache.isFlushing = false;
         if (cache.writes.size > 0) {

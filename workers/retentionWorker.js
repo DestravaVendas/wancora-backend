@@ -2,6 +2,7 @@
 import cron from 'node-cron';
 import { createClient } from "@supabase/supabase-js";
 import { getAuthenticatedClient } from '../services/google/authService.js';
+import getRedisClient from '../services/redisClient.js';
 import { google } from 'googleapis';
 import { Readable } from 'stream';
 
@@ -26,9 +27,23 @@ const getFolderId = async (drive, parentId, folderName) => {
 };
 
 const processRetention = async () => {
-    console.log("♻️ [LIFECYCLE] Iniciando ciclo de retenção de mídia...");
+    const redis = getRedisClient();
+    const LOCK_KEY = 'worker:retention:lock';
+    let lockAcquired = false;
+
+    if (redis && redis.status === 'ready') {
+        const acquired = await redis.set(LOCK_KEY, 'LOCKED', 'EX', 600, 'NX');
+        if (!acquired) return;
+        lockAcquired = true;
+    }
+
+    console.log("♻️ [LIFECYCLE] Iniciando ciclo de retenção de mídia + limpeza de system_logs...");
     
     try {
+        // 0. Rotação automática de system_logs (> 30 dias) para evitar crescimento descontrolado
+        const logsCutoff = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString();
+        await supabase.from('system_logs').delete().lt('created_at', logsCutoff);
+
         const { data: companies } = await supabase.from('companies').select('id, storage_retention_days').eq('status', 'active');
         if (!companies) return;
 
@@ -77,11 +92,13 @@ const processRetention = async () => {
                     if (urlParts.length < 2) continue;
                     const storagePath = urlParts[1];
 
-                    // 1. Se tem Drive, faz Upload
+                    let shouldDeleteFromStorage = false;
+
+                    // 1. Se tem Drive, faz Upload (só deleta do Storage se o backup concluir com sucesso)
                     if (drive && folders) {
                         const { data: blob, error } = await supabase.storage.from('chat-media').download(storagePath);
                         
-                        if (!error) {
+                        if (!error && blob) {
                             let targetFolderId = folders.files;
                             if (msg.message_type === 'audio' || msg.message_type === 'ptt') targetFolderId = folders.audio;
                             else if (msg.message_type === 'image' || msg.message_type === 'video') targetFolderId = folders.media;
@@ -103,19 +120,26 @@ const processRetention = async () => {
                             // Atualiza com link do Drive
                             await supabase.from('messages').update({
                                 media_url: driveRes.data.webViewLink,
-                                content: (msg.content || '') + `\n\n[Arquivado no Google Drive em ${new Date().toLocaleDateString()}]`
+                                content: (msg.content || '') + `\n\n[Arquivado no Google Drive em ${new Date().toLocaleDateString('pt-BR', { timeZone: 'America/Sao_Paulo' })}]`
                             }).eq('id', msg.id);
+
+                            shouldDeleteFromStorage = true;
+                        } else {
+                            console.warn(`⚠️ [LIFECYCLE] Falha no download de ${storagePath}; mantendo arquivo no Storage para evitar perda de dados.`);
                         }
                     } else {
-                        // 2. Se NÃO tem Drive, apenas marca como expirado
+                        // 2. Se NÃO tem Drive, apenas marca como expirado e libera espaço
                         await supabase.from('messages').update({
                             media_url: null, // Remove URL para não quebrar UI
-                            content: (msg.content || '') + `\n\n🚫 [Arquivo expirou e foi removido em ${new Date().toLocaleDateString()} (Sem backup configurado)]`
+                            content: (msg.content || '') + `\n\n🚫 [Arquivo expirou e foi removido em ${new Date().toLocaleDateString('pt-BR', { timeZone: 'America/Sao_Paulo' })} (Sem backup configurado)]`
                         }).eq('id', msg.id);
+                        shouldDeleteFromStorage = true;
                     }
 
-                    // 3. SEMPRE deleta do Supabase (objetivo é economizar espaço)
-                    await supabase.storage.from('chat-media').remove([storagePath]);
+                    // 3. Só deleta do Supabase Storage quando seguro
+                    if (shouldDeleteFromStorage) {
+                        await supabase.storage.from('chat-media').remove([storagePath]);
+                    }
 
                 } catch (innerError) {
                     console.error(`Erro arquivo ${msg.id}:`, innerError.message);
@@ -124,6 +148,10 @@ const processRetention = async () => {
         }
     } catch (e) {
         console.error("❌ [LIFECYCLE] Erro fatal:", e);
+    } finally {
+        if (lockAcquired && redis) {
+            await redis.del(LOCK_KEY).catch(() => {});
+        }
     }
 };
 

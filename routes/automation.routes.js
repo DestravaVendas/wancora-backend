@@ -1,5 +1,6 @@
 
 import express from "express";
+import crypto from "crypto";
 import { RateLimiterMemory } from 'rate-limiter-flexible';
 import { createCampaign } from "../controllers/campaignController.js"; 
 import { sendAppointmentConfirmation } from '../controllers/appointmentController.js';
@@ -28,29 +29,38 @@ const appointmentRateLimit = async (req, res, next) => {
     }
 };
 
-// --- VALIDAÇÃO DE SECRET INTERNO ---
-// Garante que apenas o Next.js (ou sistema autorizado) pode chamar esta rota.
-// Configure INTERNAL_API_SECRET no .env com um valor forte (ex: openssl rand -hex 32)
-const requireInternalSecret = (req, res, next) => {
-    const secret = process.env.INTERNAL_API_SECRET;
-    if (!secret) {
-        // Se a variável não está configurada, bloqueia como medida de segurança fail-safe
-        console.error('🚨 [SECURITY] INTERNAL_API_SECRET não configurado. Bloqueando rota pública.');
-        return res.status(503).json({ error: 'Serviço não configurado corretamente.' });
-    }
+// --- VALIDAÇÃO HÍBRIDA: SECRET INTERNO (Server Action público) OU JWT AUTENTICADO (Dashboard) ---
+const requireInternalSecretOrAuth = (req, res, next) => {
     const providedSecret = req.headers['x-internal-secret'];
-    if (!providedSecret || providedSecret !== secret) {
+    const secret = process.env.INTERNAL_API_SECRET;
+
+    if (typeof providedSecret === 'string' && providedSecret.length > 0) {
+        if (!secret) {
+            console.error('🚨 [SECURITY] INTERNAL_API_SECRET não configurado. Bloqueando rota pública.');
+            return res.status(503).json({ error: 'Serviço não configurado corretamente.' });
+        }
+        const a = Buffer.from(providedSecret, 'utf8');
+        const b = Buffer.from(secret, 'utf8');
+        if (a.length === b.length && crypto.timingSafeEqual(a, b)) {
+            return next();
+        }
         console.warn(`🚨 [SECURITY] Tentativa não autorizada em /appointments/confirm — IP: ${req.ip}`);
         return res.status(403).json({ error: 'Acesso não autorizado.' });
     }
-    next();
+
+    // Sem x-internal-secret: exige sessão autenticada válida (ex: NewAppointmentModal no Dashboard)
+    if (req.headers.authorization?.startsWith('Bearer ')) {
+        return requireAuth(req, res, next);
+    }
+
+    console.warn(`🚨 [SECURITY] Tentativa sem credenciais em /appointments/confirm — IP: ${req.ip}`);
+    return res.status(403).json({ error: 'Acesso não autorizado.' });
 };
 
-// --- ROTAS PÚBLICAS / SERVER-TO-SERVER ---
-// Protegida por: Rate Limit (anti-DDoS) + Secret Header (anti-acesso externo não autorizado)
+// --- ROTAS PÚBLICAS (Server-to-Server) / DASHBOARD ---
 router.post('/appointments/confirm',
     appointmentRateLimit,
-    requireInternalSecret,
+    requireInternalSecretOrAuth,
     sendAppointmentConfirmation
 );
 

@@ -1,15 +1,13 @@
 import { getContentType, normalizeJid, unwrapMessage, getBody } from '../../../utils/wppParsers.js';
 import { getAggregateVotesInPollMessage } from '@whiskeysockets/baileys';
-import { upsertMessage, ensureLeadExists, upsertContact } from '../../crm/sync.js';
-import { refreshContactInfo } from './contactHandler.js';
-import { dispatchWebhook } from '../../integrations/webhook.js';
 import { createClient } from '@supabase/supabase-js';
 import { Logger } from '../../../utils/logger.js';
 import { enqueueAIAfterDebounce } from '../../scheduler/aiQueue.js';
+import { aiStateStore } from '../../ai/aiStateStore.js';
+import { enqueueMirrorTask } from '../../crm/dbMirrorQueue.js';
 import getRedisClient from '../../redisClient.js';
 import { identityResolver } from '../pipelines/identityPipeline.js';
 import { mediaPipeline } from '../pipelines/mediaPipeline.js';
-import { sessions } from '../connection.js';
 
 
 const supabase = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_KEY, {
@@ -84,145 +82,127 @@ export const handleMessage = async (msg, sock, companyId, sessionId, isRealtime 
         if (!body && !isMedia && type !== 'stickerMessage') return;
 
         // =================================================================
-        // LID RESOLVER — PIPELINE CACHEADA
+        // LID RESOLVER — PIPELINE CACHEADA (Redis/RAM)
         // =================================================================
         jid = await identityResolver.resolveIdentity(jid, companyId);
 
+        // Montagem do payload base da mensagem (sem tocar no Supabase ainda!)
+        let normalizedType = type?.replace('Message', '') || 'unknown';
+        let normalizedContent = body;
 
-
-        // --- CORREÇÃO CRÍTICA: GARANTIA DE CONTATO ---
-        if (!isGroup) {
-            await upsertContact(jid, companyId, pushName, null, false, null, false, null, { 
-                push_name: pushName,
-                last_message_at: new Date()
-            });
-        }
-        // ----------------------------------------------
-
-        // --- GHOST CHAT PREVENTION (Groups) ---
-        if (isGroup && participantJid && !fromMe) {
-            if (pushName) {
-                await upsertContact(participantJid, companyId, null, null, false, null, false, null, { push_name: pushName });
-            }
-            if (isRealtime && fetchProfilePic) {
-                refreshContactInfo(sock, participantJid, companyId, pushName).catch(() => {});
-            }
-        }
-        
-        // --- LEAD GUARD ---
-        if (!isGroup) {
-            const { data: contact } = await supabase.from('contacts').select('is_ignored').eq('jid', jid).eq('company_id', companyId).maybeSingle();
-            if (contact?.is_ignored) {
-                 // Logger.info('baileys', `[IGNORE] Msg de ${jid} ignorada (Blacklist).`, {}, companyId);
-                 return;
-            }
-
-            const myJid = normalizeJid(sock.user?.id);
-            if (isRealtime || createLead) {
-                await ensureLeadExists(jid, companyId, pushName, myJid);
-                if (isRealtime || fetchProfilePic) {
-                    refreshContactInfo(sock, jid, companyId, pushName).catch(() => {});
-                }
-            }
-        }
-
-        // ─────────────────────────────────────────────────────────────────────
-        // PIPELINE DE MÍDIA (Isolada, Sem Bloquear o Event Loop)
-        // ─────────────────────────────────────────────────────────────────────
-        let mediaUrl = null;
-        if (isMedia) {
-            mediaUrl = await mediaPipeline.processMedia(msgId, unwrapped, type, companyId, isRealtime, downloadMedia);
-        }
-
-
-        const messageData = {
-            company_id: companyId,
-            session_id: sessionId,
-            remote_jid: jid,
-            whatsapp_id: unwrapped.key.id,
-            from_me: fromMe,
-            content: body,
-            message_type: type?.replace('Message', '') || 'unknown',
-            media_url: mediaUrl,
-            status: fromMe ? 'sent' : 'delivered',
-            created_at: new Date( (unwrapped.messageTimestamp || Date.now() / 1000) * 1000 ),
-            participant: participantJid, 
-            lead_id: null,
-            ai_processed: fromMe ? true : false // 🛡️ EXPLICITO para o Recovery Watchdog
-        };
-
-        // [TRANSCRIÇÃO REMOVIDA DAQUI — agora é fire-and-forget no bloco acima]
-        
-        if (!isGroup) {
-             const purePhone = jid.split('@')[0].replace(/\D/g, '');
-             let { data: lead } = await supabase.from('leads').select('id').eq('phone', purePhone).eq('company_id', companyId).maybeSingle();
-             
-             // 🛡️ Fallback DDI: tenta sem código de país (55 Brasil) se não achou com o número completo
-             if (!lead && purePhone.startsWith('55') && purePhone.length > 10) {
-                 const phoneWithoutDDI = purePhone.substring(2);
-                 const { data: fallbackLead } = await supabase.from('leads').select('id').eq('phone', phoneWithoutDDI).eq('company_id', companyId).maybeSingle();
-                 lead = fallbackLead;
-             }
-             
-             if (lead) messageData.lead_id = lead.id;
-        }
-
-
-        // Tratamento de Tipos Especiais
         if (type === 'pollCreationMessage' || type === 'pollCreationMessageV3') {
             const poll = unwrapped.message[type];
-            messageData.message_type = 'poll';
-            messageData.content = JSON.stringify({
+            normalizedType = 'poll';
+            normalizedContent = JSON.stringify({
                 name: poll.name,
                 options: poll.options.map(o => o.optionName),
                 selectableOptionsCount: poll.selectableOptionsCount
             });
-        }
-        else if (type === 'locationMessage' || type === 'liveLocationMessage') {
+        } else if (type === 'locationMessage' || type === 'liveLocationMessage') {
             const loc = unwrapped.message[type];
-            messageData.message_type = 'location';
-            messageData.content = JSON.stringify({ latitude: loc.degreesLatitude, longitude: loc.degreesLongitude });
-        }
-        else if (type === 'contactMessage') {
+            normalizedType = 'location';
+            normalizedContent = JSON.stringify({ latitude: loc.degreesLatitude, longitude: loc.degreesLongitude });
+        } else if (type === 'contactMessage') {
             const contact = unwrapped.message[type];
-            messageData.message_type = 'contact';
-            messageData.content = JSON.stringify({ displayName: contact.displayName, vcard: contact.vcard });
+            normalizedType = 'contact';
+            normalizedContent = JSON.stringify({ displayName: contact.displayName, vcard: contact.vcard });
         }
 
-        await upsertMessage(messageData);
+        const baseMessageData = {
+            company_id: companyId,
+            session_id: sessionId,
+            remote_jid: jid,
+            whatsapp_id: msgId,
+            from_me: fromMe,
+            content: normalizedContent,
+            message_type: normalizedType,
+            media_url: null,
+            status: fromMe ? 'sent' : 'delivered',
+            created_at: new Date((unwrapped.messageTimestamp || Date.now() / 1000) * 1000),
+            participant: participantJid,
+            lead_id: null,
+            ai_processed: fromMe ? true : false
+        };
 
-        // 🛡️ Fire-and-forget: Atualização de Foto de Perfil em tempo real (Agenda)
-        if (isRealtime && !fromMe && !isGroup) {
-            const sock = sessions.get(sessionId);
-            if (sock) {
-                Promise.resolve().then(async () => {
-                    try {
-                        const url = await sock.profilePictureUrl(jid, 'image');
-                        if (url) {
-                            await supabase.from('contacts')
-                                .update({ profile_pic_url: url })
-                                .eq('jid', jid)
-                                .eq('company_id', companyId);
-                        }
-                    } catch (e) {
-                        // Ignora erro silenciosamente (contato sem foto ou privada)
+        // =================================================================
+        // 🚀 PISTA 1 (HOT PATH DA IA — ZERO BLOQUEIO DE SUPABASE)
+        // =================================================================
+        let pauseLeadInDb = false;
+
+        if (isRealtime && !isGroup) {
+            if (fromMe) {
+                // Verifica no Redis se esta mensagem foi enviada pela IA/Automações (Anti-Eco)
+                const sentByAi = await aiStateStore.isAiSent(sessionId, msgId);
+                if (!sentByAi) {
+                    // Intervenção humana real pelo celular! Pausa a IA imediatamente no Redis
+                    await aiStateStore.pauseAI(companyId, jid, 'human_phone');
+                    await aiStateStore.appendSessionTurn(
+                        companyId,
+                        jid,
+                        'model',
+                        `[Atendente Humano]: ${normalizedContent || `[${normalizedType}]`}`
+                    );
+                    pauseLeadInDb = true;
+                    console.log(`✋ [PISTA 1] Humano respondeu pelo celular para ${jid}. IA pausada no Redis.`);
+                }
+            } else {
+                // Mensagem recebida de cliente: checa blacklist, trava de pausa e modo de escuta (todos O(1) no Redis)
+                const [ignored, pauseState, companyAICfg] = await Promise.all([
+                    aiStateStore.isContactIgnored(companyId, jid),
+                    aiStateStore.isAIPaused(companyId, jid),
+                    aiStateStore.getCompanyAIConfig(companyId)
+                ]);
+
+                let blockedByWhitelist = false;
+                const listeningMode = companyAICfg?.aiConfig?.listening_mode || 'open';
+
+                if (!ignored && !pauseState.paused && listeningMode === 'whitelist_only') {
+                    const authPass = await aiStateStore.getLeadAuthorization(companyId, jid);
+                    if (!authPass?.authorized) {
+                        blockedByWhitelist = true;
+                        console.log(`🔒 [PISTA 1 - WHITELIST] Contato ${jid} sem passe ativo. IA silenciosa.`);
                     }
-                });
+                }
+
+                if (ignored || pauseState.paused || blockedByWhitelist) {
+                    baseMessageData.ai_processed = true; // Evita Recovery Watchdog tentar reprocessar
+                } else {
+                    // Se for áudio/PTT, inicia transcrição direta RAM -> Redis em paralelo (zero Storage/DB)
+                    if (type === 'audioMessage' || type === 'pttMessage') {
+                        mediaPipeline.transcribeAudioDirectToRedis(msgId, unwrapped, companyId).catch(() => {});
+                    }
+
+                    // Dispara imediatamente para o Debounce/Observador no Redis
+                    enqueueAIAfterDebounce({
+                        ...baseMessageData,
+                        push_name: pushName || null
+                    });
+                }
             }
         }
 
-        // 🛡️ O GATILHO DA I.A: Entrega a mensagem processada direto para a fila de Debounce do BullMQ!
-        if (isRealtime && !fromMe && !isGroup) {
-            enqueueAIAfterDebounce(messageData);
-        }
-
-        if (isRealtime) {
-            const { data: instance } = await supabase.from('instances').select('webhook_url, webhook_enabled, id').eq('session_id', sessionId).single();
-            if (instance?.webhook_enabled && instance.webhook_url) {
-                const webhookPayload = { ...messageData, pushName, participant: participantJid };
-                dispatchWebhook(instance.webhook_url, 'message.upsert', webhookPayload, instance.id);
-            }
-        }
+        // =================================================================
+        // 🪞 PISTA 2 (ESPELHO VISUAL PASSIVO — ASSÍNCRONO PARA O FRONTEND)
+        // Salva 100% das mensagens do WhatsApp (celular, site, IA, recebidas)
+        // sem jamais atrasar ou interferir na Pista 1.
+        // =================================================================
+        enqueueMirrorTask({
+            msgId,
+            unwrapped,
+            type,
+            isMedia,
+            isGroup,
+            isRealtime,
+            fromMe,
+            jid,
+            participantJid,
+            pushName,
+            companyId,
+            sessionId,
+            baseMessageData,
+            options,
+            pauseLeadInDb
+        });
 
     } catch (e) {
         Logger.error('baileys', `[HANDLER] Erro ao processar msg ${msg.key?.id}`, { error: e.message }, companyId);
@@ -262,8 +242,34 @@ export const handleMessageUpdate = async (updates, companyId) => {
                             pollUpdates: update.pollUpdates,
                         });
 
+                        // Converte agregação do Baileys para o schema padronizado do Frontend (PollBubble.tsx):
+                        // [{ voterJid, ts, selectedOptions: string[] }] preservando votos anteriores
+                        const existingVotes = Array.isArray(originalMsg.poll_votes)
+                            ? originalMsg.poll_votes.filter(v => v && typeof v.voterJid === 'string')
+                            : [];
+                        const votesByVoter = new Map(existingVotes.map(v => [v.voterJid, v]));
+
+                        const updatedByVoter = new Map();
+                        for (const agg of aggregatedVotes || []) {
+                            for (const voter of agg.voters || []) {
+                                const normVoter = normalizeJid(voter);
+                                if (!normVoter) continue;
+                                const list = updatedByVoter.get(normVoter) || [];
+                                if (!list.includes(agg.name)) list.push(agg.name);
+                                updatedByVoter.set(normVoter, list);
+                            }
+                        }
+
+                        if (updatedByVoter.size > 0) {
+                            for (const [vJid, selectedOptions] of updatedByVoter.entries()) {
+                                votesByVoter.set(vJid, { voterJid: vJid, ts: Date.now(), selectedOptions });
+                            }
+                        } else if (voterJid && Array.isArray(vote?.selectedOptions)) {
+                            votesByVoter.set(voterJid, { voterJid, ts: Date.now(), selectedOptions: vote.selectedOptions });
+                        }
+
                         await supabase.from('messages')
-                            .update({ poll_votes: aggregatedVotes })
+                            .update({ poll_votes: Array.from(votesByVoter.values()) })
                             .eq('whatsapp_id', pollMsgId)
                             .eq('company_id', companyId);
                     } catch (e) {
@@ -277,18 +283,19 @@ export const handleMessageUpdate = async (updates, companyId) => {
 
 export const handleReceiptUpdate = async (events, companyId) => {
     for (const event of events) {
-        const { key, receipt } = event;
-        if (receipt.userJid) continue; 
+        const { key, receipt } = event || {};
+        if (!key?.id || !receipt) continue;
         
-        let statusStr = 'sent';
-        const type = event.type; 
-        
-        if (type === 'read' || type === 'read-self') statusStr = 'read';
-        else if (type === 'delivery') statusStr = 'delivered';
+        let statusStr = null;
+        if (receipt.playedTimestamp) statusStr = 'played';
+        else if (receipt.readTimestamp) statusStr = 'read';
+        else if (receipt.receiptTimestamp) statusStr = 'delivered';
+        else if (event.type === 'read' || event.type === 'read-self') statusStr = 'read';
+        else if (event.type === 'delivery') statusStr = 'delivered';
         else continue;
 
         const updateData = { status: statusStr };
-        if (statusStr === 'read') updateData.read_at = new Date();
+        if (statusStr === 'read' || statusStr === 'played') updateData.read_at = new Date();
         else if (statusStr === 'delivered') updateData.delivered_at = new Date();
 
         await supabase.from('messages')

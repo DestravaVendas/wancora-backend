@@ -3,7 +3,6 @@ import express from "express";
 import { createClient } from "@supabase/supabase-js";
 import { sendMessage, sendPollVote, sendReaction, deleteMessage, markChatAsRead, subscribeToPresence, refreshContactPic } from "../controllers/whatsappController.js";
 import { requireAuth, requireSessionTenant } from "../middleware/auth.js";
-import { apiLimiter } from "../middleware/limiter.js";
 import { normalizeJid } from "../utils/wppParsers.js";
 
 const router = express.Router();
@@ -12,14 +11,13 @@ const supabase = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_KEY
 });
 
 router.use(requireAuth);
-router.use(apiLimiter);
 router.use(requireSessionTenant);
 
-// Enviar Mensagem (Com Salvamento Otimista)
+// Enviar Mensagem (Origem Humana via Tela do Wancora CRM)
 router.post("/send", async (req, res) => {
   const { 
       sessionId, to, text, type, url, caption, 
-      poll, location, contact, ptt, mimetype, fileName
+      poll, location, contact, product, card, ptt, mimetype, fileName
   } = req.body;
   
   const companyId = req.user.companyId;
@@ -31,14 +29,15 @@ router.post("/send", async (req, res) => {
   try {
     const cleanTo = normalizeJid(to);
     
-    // Payload padronizado
+    // Payload padronizado (origin: 'human_web' pausa a IA automaticamente no Redis)
     const payload = {
         sessionId,
         to: cleanTo,
         type: type || 'text',
         content: text,
-        url, caption, poll, location, contact, ptt, mimetype, fileName,
-        companyId
+        url, caption, poll, location, contact, product, card, ptt, mimetype, fileName,
+        companyId,
+        origin: 'human_web'
     };
 
     // 1. Envio via Controller/Service

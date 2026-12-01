@@ -78,9 +78,10 @@ export const enqueueMessage = async (msg, sock, companyId, sessionId, isRealtime
 
     try {
         await messageQueue.add('process_message', payload, {
-            attempts: 1,
+            attempts: 3,
+            backoff: { type: 'exponential', delay: 3000 },
             removeOnComplete: true,
-            removeOnFail: true,
+            removeOnFail: { count: 200 },
             jobId: `msg:${sessionId}:${msg.key?.id}` // Idempotência baseada em ID de mensagem
         });
     } catch (e) {

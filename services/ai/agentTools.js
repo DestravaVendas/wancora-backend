@@ -1,8 +1,10 @@
 import { createClient } from "@supabase/supabase-js";
-import { sendMessage } from "../baileys/sender.js";
+import { whatsappGateway } from "../gateway/whatsappGateway.js";
 import { getSessionId } from "../../controllers/whatsappController.js";
 import { normalizeJid } from "../../utils/wppParsers.js";
 import { getDriveClient } from "../../utils/googleDrive.js";
+
+const MAX_DRIVE_SEND_BYTES = 25 * 1024 * 1024; // 25MB (evita OOM em RAM)
 
 const supabase = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_KEY);
 
@@ -61,13 +63,26 @@ export const sendFile = async (companyId, remoteJid, googleId) => {
         const drive = await getDriveClient(companyId);
         if (!drive) return { success: false, error: "Integração com Google Drive não configurada." };
 
-        // 1. Busca metadados do arquivo
+        // 1. Busca metadados do arquivo (incluindo size e webViewLink para proteção anti-OOM)
         const fileMetadata = await drive.files.get({
             fileId: googleId,
-            fields: 'id, name, mimeType'
+            fields: 'id, name, mimeType, size, webViewLink'
         });
 
-        const { name, mimeType } = fileMetadata.data;
+        const { name, mimeType, size, webViewLink } = fileMetadata.data;
+        const sessionId = await getSessionId(companyId);
+        if (!sessionId) return { success: false, error: "Sessão do WhatsApp não encontrada." };
+
+        if (size && Number(size) > MAX_DRIVE_SEND_BYTES) {
+            await whatsappGateway.sendText({
+                sessionId,
+                companyId,
+                to: remoteJid,
+                text: `📁 *${name}* (${Math.round(Number(size) / 1024 / 1024)}MB)\n\nAcesse o arquivo pelo link:\n${webViewLink || ''}`,
+                origin: 'ai'
+            });
+            return { success: true, message: `Arquivo grande; link do Drive enviado para o cliente.` };
+        }
 
         // 2. Baixa o conteúdo do arquivo
         const res = await drive.files.get(
@@ -77,17 +92,16 @@ export const sendFile = async (companyId, remoteJid, googleId) => {
 
         const buffer = Buffer.from(res.data);
 
-        // 3. Envia via Baileys
-        const sessionId = await getSessionId(companyId);
-        if (!sessionId) return { success: false, error: "Sessão do WhatsApp não encontrada." };
-
-        await sendMessage({
+        // 3. Envia via Gateway (origin: 'ai')
+        await whatsappGateway.send({
             sessionId,
+            companyId,
             to: remoteJid,
             type: 'document',
-            content: buffer,
+            url: buffer,
             fileName: name,
-            mimetype: mimeType
+            mimetype: mimeType,
+            origin: 'ai'
         });
 
         return { success: true, message: `Arquivo '${name}' enviado com sucesso para o cliente.` };
@@ -137,17 +151,31 @@ export const scheduleMeeting = async (companyId, leadId, title, dateISO, descrip
  */
 export const handoffAndReport = async (companyId, leadId, remoteJid, summary, reason, reportingPhones) => {
     try {
-        // 1. Pausa o Bot
-        await supabase.from('leads').update({ bot_status: 'paused' }).eq('id', leadId).eq('company_id', companyId);
+        // 1. Pausa o Bot no banco (espelho visual) — resolve leadId por telefone se vier null
+        let targetLeadId = leadId;
+        if (!targetLeadId && remoteJid) {
+            const cleanPhone = String(remoteJid).split('@')[0].replace(/\D/g, '');
+            const { data: foundLead } = await supabase
+                .from('leads')
+                .select('id')
+                .eq('company_id', companyId)
+                .eq('phone', cleanPhone)
+                .maybeSingle();
+            targetLeadId = foundLead?.id || null;
+        }
+        if (targetLeadId) {
+            await supabase.from('leads').update({ bot_status: 'paused' }).eq('id', targetLeadId).eq('company_id', companyId);
+        }
 
-        // 2. Notifica o Cliente
+        // 2. Notifica o Cliente via Gateway (origin: 'ai' evita eco)
         const sessionId = await getSessionId(companyId);
         if (sessionId) {
-            await sendMessage({
+            await whatsappGateway.sendText({
                 sessionId,
+                companyId,
                 to: remoteJid,
-                type: 'text',
-                content: "Estou transferindo seu atendimento para um especialista humano. Um momento, por favor."
+                text: "Estou transferindo seu atendimento para um especialista humano. Um momento, por favor.",
+                origin: 'ai'
             });
         }
 
@@ -161,11 +189,12 @@ export const handoffAndReport = async (companyId, leadId, remoteJid, summary, re
             for (const phone of reportingPhones) {
                 const adminJid = `${phone.replace(/\D/g, '')}@s.whatsapp.net`;
                 if (sessionId) {
-                    await sendMessage({
+                    await whatsappGateway.sendText({
                         sessionId,
+                        companyId,
                         to: adminJid,
-                        type: 'text',
-                        content: reportMsg
+                        text: reportMsg,
+                        origin: 'system'
                     }).catch(e => console.error("Erro ao enviar relatório:", e));
                 }
             }
@@ -190,11 +219,9 @@ export const checkAvailability = async (companyId, dateISO) => {
             return { success: false, error: "Data inválida para checagem da agenda. Use o fomato ISO 8601 (ex: YYYY-MM-DD)." };
         }
 
-        const startOfDay = new Date(safeDate);
-        startOfDay.setHours(0, 0, 0, 0);
-        
-        const endOfDay = new Date(safeDate);
-        endOfDay.setHours(23, 59, 59, 999);
+        const dateOnly = String(dateISO).slice(0, 10);
+        const startOfDay = new Date(`${dateOnly}T00:00:00-03:00`);
+        const endOfDay = new Date(`${dateOnly}T23:59:59.999-03:00`);
 
         const { data, error } = await supabase
             .from('appointments')
@@ -212,10 +239,10 @@ export const checkAvailability = async (companyId, dateISO) => {
             return { success: true, message: "A agenda está TOTALMENTE LIVRE neste dia. Você pode oferecer qualquer horário comercial (ex: 09h às 18h)." };
         }
 
-        // Retorna os slots ocupados para a IA desviar deles
+        // Retorna os slots ocupados no fuso de Brasília (America/Sao_Paulo)
         const occupiedSlots = data.map(app => ({
-            inicio: new Date(app.start_time).toLocaleTimeString('pt-BR', { hour: '2-digit', minute:'2-digit' }),
-            fim: new Date(app.end_time).toLocaleTimeString('pt-BR', { hour: '2-digit', minute:'2-digit' })
+            inicio: new Date(app.start_time).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit', timeZone: 'America/Sao_Paulo' }),
+            fim: new Date(app.end_time).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit', timeZone: 'America/Sao_Paulo' })
         }));
 
         return { 

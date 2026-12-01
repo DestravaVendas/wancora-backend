@@ -127,7 +127,12 @@ export const sendPollVote = async (sessionId, companyId, remoteJid, pollId, opti
         const session = sessions.get(sessionId);
         if (!session || !session.sock) throw new Error("Sessão desconectada.");
 
-        const { data: pollMsg } = await supabase.from('messages').select('whatsapp_id, from_me, content').eq('id', pollId).single();
+        const { data: pollMsg } = await supabase
+            .from('messages')
+            .select('whatsapp_id, from_me, content')
+            .eq('id', pollId)
+            .eq('company_id', companyId)
+            .single();
         if (!pollMsg) throw new Error("Enquete não encontrada no banco.");
 
         // --- DIAGNÓSTICO DE ENQUETE (RAIO-X) ---
@@ -201,7 +206,12 @@ export const sendPollVote = async (sessionId, companyId, remoteJid, pollId, opti
         // Atualização Otimista no Banco (Para feedback imediato)
         const myJid = normalizeJid(session.sock.user?.id);
         
-        const { data: currentMsg } = await supabase.from('messages').select('poll_votes').eq('whatsapp_id', pollMsg.whatsapp_id).single();
+        const { data: currentMsg } = await supabase
+            .from('messages')
+            .select('poll_votes')
+            .eq('whatsapp_id', pollMsg.whatsapp_id)
+            .eq('company_id', companyId)
+            .single();
         let votes = currentMsg?.poll_votes || [];
         
         // Remove voto anterior do mesmo usuário (se houver) e adiciona o novo
@@ -222,7 +232,12 @@ export const sendReaction = async (sessionId, companyId, remoteJid, msgId, react
         const session = sessions.get(sessionId);
         if (!session?.sock) throw new Error("Sessão desconectada.");
 
-        const { data: targetMsg } = await supabase.from('messages').select('whatsapp_id, from_me').eq('id', msgId).single();
+        const { data: targetMsg } = await supabase
+            .from('messages')
+            .select('whatsapp_id, from_me')
+            .eq('id', msgId)
+            .eq('company_id', companyId)
+            .single();
         if (!targetMsg) throw new Error("Mensagem alvo não encontrada.");
 
         // Se reaction for vazia, envia string vazia para remover
@@ -245,7 +260,12 @@ export const deleteMessage = async (sessionId, companyId, remoteJid, msgId, ever
         if (everyone) {
             const session = sessions.get(sessionId);
             if (session?.sock) {
-                const { data: targetMsg } = await supabase.from('messages').select('whatsapp_id, from_me').eq('id', msgId).single();
+                const { data: targetMsg } = await supabase
+            .from('messages')
+            .select('whatsapp_id, from_me')
+            .eq('id', msgId)
+            .eq('company_id', companyId)
+            .single();
                 if (targetMsg) {
                     const key = { remoteJid: normalizeJid(remoteJid), id: targetMsg.whatsapp_id, fromMe: targetMsg.from_me };
                     await executeLocked(sessionId, async () => {

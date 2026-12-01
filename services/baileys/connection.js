@@ -13,8 +13,11 @@ import { deleteSessionData, updateInstanceStatus, normalizeJid } from '../crm/sy
 import { createClient } from "@supabase/supabase-js";
 import getRedisClient from '../redisClient.js'; 
 import pino from 'pino';
+import crypto from 'crypto';
 import { Logger } from '../../utils/logger.js'; 
 import { resetHistoryState } from './handlers/historyHandler.js'; // Import Vital
+
+const INSTANCE_ID = crypto.randomUUID(); // Único por processo/container (evita colisão PID 1 no Render/Docker)
 
 const supabase = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_KEY, {
     auth: { persistSession: false }
@@ -36,8 +39,8 @@ const acquireLock = async (sessionId) => {
     const redis = getRedisClient();
     if (!redis) return true; // Se não tem redis, ignora (risco de duplicidade)
     const lockKey = `lock:session:${sessionId}`;
-    // Tenta adquirir a trava por 45 segundos usando o PID do processo como valor
-    const acquired = await redis.set(lockKey, process.pid, 'NX', 'PX', 45000);
+    // Tenta adquirir a trava por 45 segundos usando o INSTANCE_ID único do container
+    const acquired = await redis.set(lockKey, INSTANCE_ID, 'NX', 'PX', 45000);
     return acquired === 'OK';
 };
 
@@ -53,7 +56,7 @@ const releaseLock = async (sessionId) => {
     if (!redis) return;
     const lockKey = `lock:session:${sessionId}`;
     const current = await redis.get(lockKey);
-    if (current == process.pid) {
+    if (current === INSTANCE_ID) {
         await redis.del(lockKey);
     }
 };
@@ -92,24 +95,26 @@ const checkIsBusiness = async (sock) => {
     }
 };
 
-export const killSession = async (sessionId) => {
+export const killSession = async (sessionId, { keepLock = false } = {}) => {
     if (sessions.has(sessionId)) {
         console.log(`💀 [CONNECTION] Matando sessão ${sessionId} (Hard Kill)...`);
         
-        // Limpa o Heartbeat do Lock
-        if (sessionLocks.has(sessionId)) {
-            clearInterval(sessionLocks.get(sessionId));
-            sessionLocks.delete(sessionId);
+        // Limpa o Heartbeat do Lock (preserva o lock se chamado durante startSession recém-adquirido)
+        if (!keepLock) {
+            if (sessionLocks.has(sessionId)) {
+                clearInterval(sessionLocks.get(sessionId));
+                sessionLocks.delete(sessionId);
+            }
+            await releaseLock(sessionId);
         }
-        await releaseLock(sessionId);
 
         const session = sessions.get(sessionId);
         try {
-            // Remove listeners do Baileys
+            // Remove TODOS os listeners do Baileys (evita memory leak)
             if (session.sock && session.sock.ev) {
-                session.sock.ev.removeAllListeners('connection.update');
-                session.sock.ev.removeAllListeners('creds.update');
-                session.sock.ev.removeAllListeners('messages.upsert');
+                if (typeof session.sock.ev.removeAllListeners === 'function') {
+                    session.sock.ev.removeAllListeners();
+                }
             }
             
             // Encerra socket de forma segura
@@ -173,7 +178,7 @@ setInterval(async () => {
                 const lastUpdate = new Date(dbSess.updated_at).getTime();
                 if (['connecting', 'qrcode'].includes(dbSess.status) && (now - lastUpdate > 600000)) {
                     console.warn(`⏳ [WATCHDOG] Sessão ${dbSess.session_id} travada em '${dbSess.status}'. Forçando reinício.`);
-                    killSession(dbSess.session_id);
+                    await killSession(dbSess.session_id);
                     startSession(dbSess.session_id, dbSess.company_id).catch(() => {});
                 }
 
@@ -210,7 +215,7 @@ export const startSession = async (sessionId, companyId) => {
         return null;
     }
 
-    await killSession(sessionId);
+    await killSession(sessionId, { keepLock: true });
     await new Promise(r => setTimeout(r, 1000));
 
     try {
@@ -250,7 +255,8 @@ export const startSession = async (sessionId, companyId) => {
             } : undefined,
             // ANTI-BAN: Atualizado para Ubuntu Chrome (Evita erro 428 de handshake do WhatsApp na v2.3000+)
             browser: ['Ubuntu', 'Chrome', '20.0.04'], 
-            syncFullHistory: true, 
+            // Configurável por env (default false para evitar pico de RAM no Render)
+            syncFullHistory: process.env.BAILEYS_SYNC_FULL_HISTORY === 'true', 
             // ANTI-BAN: Comportamento humano — aparece online ao conectar (§2.1)
             markOnlineOnConnect: true,
             generateHighQualityLinkPreview: true,
@@ -335,13 +341,14 @@ export const startSession = async (sessionId, companyId) => {
                     // 🔴 [ANTI-BAN] Marca como banida ANTES de deletar para bloquear o Watchdog (Hard Rule §12.3)
                     bannedSessions.add(sessionId);
                     retries.delete(sessionId); // Zera retries para não tentar reconectar
+                    await killSession(sessionId);
                     await deleteSessionData(sessionId, companyId);
                     return; 
                 }
 
                 if (isCryptoError && !isConflict) {
                     Logger.error('baileys', `Erro de Criptografia (Bad MAC/Signal). Tentando reparar...`, { sessionId, error: errorMsg }, companyId);
-                    killSession(sessionId);
+                    await killSession(sessionId);
                     handleReconnect(sessionId, companyId, 5000);
                     return;
                 }
@@ -354,13 +361,13 @@ export const startSession = async (sessionId, companyId) => {
                      
                      Logger.warn('baileys', `Conflito/Erro de Stream (${statusCode}). Jitter: ${jitter}ms.`, { sessionId }, companyId);
                      
-                     killSession(sessionId); 
+                     await killSession(sessionId); 
                      handleReconnect(sessionId, companyId, jitter); 
                      return;
                 }
 
                 // FIX: Sempre libera a trava em memória e Redis antes de tentar reconectar
-                killSession(sessionId);
+                await killSession(sessionId);
                 handleReconnect(sessionId, companyId, 0);
             }
 
@@ -458,7 +465,7 @@ export const shutdownAllSessions = async () => {
     
     for (const sessionId of activeSessions) {
         try {
-            killSession(sessionId);
+            await killSession(sessionId);
             Logger.info('baileys', `Sessão encerrada: ${sessionId}`);
         } catch (e) {
             Logger.error('baileys', `Erro ao encerrar sessão: ${sessionId}`, { error: e.message });
@@ -470,7 +477,7 @@ export const shutdownAllSessions = async () => {
 };
 
 export const deleteSession = async (sessionId, companyId) => {
-    killSession(sessionId);
+    await killSession(sessionId);
     retries.delete(sessionId); 
     await deleteSessionData(sessionId, companyId);
 };

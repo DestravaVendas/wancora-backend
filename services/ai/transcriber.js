@@ -1,64 +1,65 @@
 import { GoogleGenAI } from "@google/genai";
-import { createClient } from "@supabase/supabase-js";
+import { aiStateStore } from "./aiStateStore.js";
 
-// Cliente Supabase para buscar chaves se necessário
-const supabase = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_KEY, {
-    auth: { persistSession: false }
-});
+const aiClientCache = new Map();
 
 const getAIClient = async (companyId) => {
-    let apiKey = process.env.NEXT_PUBLIC_GEMINI_API_KEY || process.env.API_KEY || process.env.GEMINI_API_KEY; // Fallback Global
+    let apiKey = (process.env.GEMINI_API_KEY || process.env.API_KEY || '').trim();
 
     if (companyId) {
-        const { data: company } = await supabase
-            .from('companies')
-            .select('ai_config')
-            .eq('id', companyId)
-            .single();
-        
-        if (company?.ai_config?.apiKey) {
-            apiKey = company.ai_config.apiKey;
+        const cfg = await aiStateStore.getCompanyAIConfig(companyId);
+        if (cfg?.aiConfig?.apiKey && String(cfg.aiConfig.apiKey).trim().length > 10) {
+            apiKey = String(cfg.aiConfig.apiKey).trim();
         }
     }
 
     if (!apiKey) return null;
-    return new GoogleGenAI({ apiKey });
+    if (!aiClientCache.has(apiKey)) {
+        aiClientCache.set(apiKey, new GoogleGenAI({ apiKey }));
+    }
+    return aiClientCache.get(apiKey);
 };
 
 /**
- * Transcreve um buffer de áudio usando Gemini 3 Flash
- * @param {Buffer} audioBuffer - Buffer do arquivo de áudio (MP3/OGG/WAV)
- * @param {string} mimeType - Mime type do áudio
- * @param {string} companyId - ID da empresa para buscar a chave correta
+ * Transcreve um buffer de áudio usando Gemini 2.5 Flash com retry para 503/429
  */
 export const transcribeAudio = async (audioBuffer, mimeType, companyId) => {
-    try {
-        const ai = await getAIClient(companyId);
-        if (!ai) {
-            console.error("❌ [TRANSCRIBER] Chave API não encontrada.");
-            return null;
-        }
-
-        const response = await ai.models.generateContent({
-            model: "gemini-1.5-flash", // 🟢 PROD: modelo estável GA (o 2.0-flash foi descontinuado hoje)
-            contents: [
-                { text: "Transcreva este áudio exatamente como foi dito. Se for apenas ruído ou silêncio, retorne [Inaudível]. Apenas o texto, sem formatação." },
-                {
-                    inlineData: {
-                        mimeType: mimeType || 'audio/ogg',
-                        data: audioBuffer.toString("base64")
-                    }
-                }
-            ],
-            config: {
-                temperature: 0.2
-            }
-        });
-        
-        return response.text?.trim() || null;
-
-    } catch (error) {
-        console.error("❌ [TRANSCRIBER] Falha na transcrição:", error.message);
+    const ai = await getAIClient(companyId);
+    if (!ai) {
+        console.error("❌ [TRANSCRIBER] Chave API não encontrada.");
         return null;
     }
+
+    const base64Audio = audioBuffer.toString("base64");
+    const safeMime = mimeType || 'audio/ogg';
+    const maxAttempts = 2;
+
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+        try {
+            const response = await ai.models.generateContent({
+                model: attempt === 0 ? "gemini-3.5-transcribe" : "gemini-3.5-flash-lite",
+                contents: [
+                    { text: "Transcreva este áudio exatamente como foi dito. Se for apenas ruído ou silêncio, retorne [Inaudível]. Apenas o texto, sem formatação." },
+                    {
+                        inlineData: {
+                            mimeType: safeMime,
+                            data: base64Audio
+                        }
+                    }
+                ],
+                config: { temperature: 0.2 }
+            });
+            return response.text?.trim() || null;
+        } catch (error) {
+            const msg = error?.message || '';
+            const isTransient = msg.includes('503') || msg.includes('429') || error?.status === 503 || error?.status === 429;
+            if (isTransient && attempt < maxAttempts - 1) {
+                await new Promise(r => setTimeout(r, 2500));
+                continue;
+            }
+            console.error("❌ [TRANSCRIBER] Falha na transcrição:", msg);
+            return null;
+        }
+    }
+    return null;
 };

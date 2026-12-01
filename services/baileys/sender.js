@@ -2,10 +2,13 @@ import { sessions } from './connection.js';
 import { delay, generateWAMessageFromContent, proto } from '@whiskeysockets/baileys';
 import { Sticker, StickerTypes } from 'wa-sticker-formatter';
 import { normalizeJid } from '../../utils/wppParsers.js';
+import { assertSafeExternalUrl } from '../../utils/urlGuard.js';
 import { convertAudioToOpus } from '../../utils/audioConverter.js';
 import { transcribeAudio } from '../../services/ai/transcriber.js';
 import { getFileBuffer } from '../../services/google/driveService.js';
+import { aiStateStore } from '../ai/aiStateStore.js';
 import { createClient } from "@supabase/supabase-js";
+import crypto from 'crypto';
 import sharp from 'sharp';
 import axios from 'axios';
 
@@ -95,6 +98,7 @@ export const sendReaction = async (sessionId, jid, messageId, emoji) => {
 
 // Helper para converter imagem em Sticker WebP (512x512) com Metadados EXIF
 const convertToSticker = async (url) => {
+    assertSafeExternalUrl(url);
     const response = await axios.get(url, { responseType: 'arraybuffer', timeout: 10000 });
     const buffer = Buffer.from(response.data);
 
@@ -115,6 +119,7 @@ const convertToSticker = async (url) => {
 // Helper para gerar Thumbnail JPEG (Pequena) para Rich Link
 const generateThumbnail = async (url) => {
     try {
+        assertSafeExternalUrl(url);
         // Timeout de 5s para não travar o envio se a imagem for pesada ou lenta
         const response = await axios.get(url, { responseType: 'arraybuffer', timeout: 5000 });
         const buffer = Buffer.from(response.data);
@@ -147,7 +152,8 @@ export const sendMessage = async ({
     card,
     driveFileId, 
     companyId,
-    timingConfig // [NOVO] Configuração de tempo { min_delay, max_delay, override_typing_time }
+    timingConfig, // [NOVO] Configuração de tempo { min_delay, max_delay, override_typing_time }
+    origin = 'system' // 'ai' | 'human_web' | 'campaign' | 'agenda' | 'system'
 }, retryCount = 0) => {
     
     const session = sessions.get(sessionId);
@@ -160,7 +166,7 @@ export const sendMessage = async ({
             // Tenta novamente preservando todos os parâmetros
             return sendMessage({ 
                 sessionId, to, type, content, url, caption, fileName, mimetype, 
-                ptt, poll, location, contact, product, card, driveFileId, companyId, timingConfig 
+                ptt, poll, location, contact, product, card, driveFileId, companyId, timingConfig, origin 
             }, retryCount + 1);
         }
         throw new Error("Conexão com WhatsApp perdida ou fechada durante o processo de envio.");
@@ -196,7 +202,12 @@ export const sendMessage = async ({
                 try {
                     let realGoogleId = driveFileId;
                     if (driveFileId.length === 36) { 
-                         const { data: fileData } = await supabase.from('drive_cache').select('google_id').eq('id', driveFileId).single();
+                         const { data: fileData } = await supabase
+                             .from('drive_cache')
+                             .select('google_id')
+                             .eq('id', driveFileId)
+                             .eq('company_id', companyId)
+                             .single();
                          if (fileData) realGoogleId = fileData.google_id;
                     }
 
@@ -303,20 +314,36 @@ export const sendMessage = async ({
             await sock.sendPresenceUpdate('paused', jid);
 
             let sentMsg;
+            const toMediaSource = (src) => (typeof src === 'string' ? { url: src } : src);
+
+            // 🛡️ [ANTI-ECO DETERMINÍSTICO] Pré-gera ID e registra no Redis ANTES do envio
+            // Elimina 100% da race condition quando messages.upsert (fromMe) chega antes da Promise resolver
+            const preMessageId = `3EB0${crypto.randomBytes(10).toString('hex').toUpperCase()}`;
+            const sendOpts = { messageId: preMessageId };
+
+            if (origin === 'human_web' && companyId) {
+                // Humano respondeu pela tela do Wancora CRM → pausa a IA imediatamente no Redis
+                await aiStateStore.pauseAI(companyId, jid, 'human_web');
+                if (content || caption) {
+                    await aiStateStore.appendSessionTurn(companyId, jid, 'model', `[Atendente Humano]: ${content || caption}`);
+                }
+            } else {
+                await aiStateStore.markAiSent(sessionId, preMessageId, origin);
+            }
             
             switch (type) {
                 case 'text':
                     sentMsg = await sock.sendMessage(jid, { 
                         text: content || "",
-                    });
+                    }, sendOpts);
                     break;
 
                 case 'image':
-                    sentMsg = await sock.sendMessage(jid, { image: url, caption: caption });
+                    sentMsg = await sock.sendMessage(jid, { image: toMediaSource(url), caption: caption }, sendOpts);
                     break;
 
                 case 'video':
-                    sentMsg = await sock.sendMessage(jid, { video: url, caption: caption, gifPlayback: false });
+                    sentMsg = await sock.sendMessage(jid, { video: toMediaSource(url), caption: caption, gifPlayback: false }, sendOpts);
                     break;
 
                 case 'audio':
@@ -330,7 +357,7 @@ export const sendMessage = async ({
                                 seconds: duration,
                                 mimetype: 'audio/ogg; codecs=opus',
                                 waveform: Buffer.from(waveform)
-                            });
+                            }, sendOpts);
 
                             if (companyId) {
                                 transcribeAudio(buffer, 'audio/ogg', companyId).then(text => {
@@ -340,23 +367,23 @@ export const sendMessage = async ({
                                 });
                             }
                         } catch (conversionError) {
-                            sentMsg = await sock.sendMessage(jid, { audio: { url }, ptt: false, mimetype: mimetype || 'audio/mp4' });
+                            sentMsg = await sock.sendMessage(jid, { audio: { url }, ptt: false, mimetype: mimetype || 'audio/mp4' }, sendOpts);
                         }
                     } else {
-                        sentMsg = await sock.sendMessage(jid, { audio: url, ptt: false, mimetype: mimetype || 'audio/mp4' });
+                        sentMsg = await sock.sendMessage(jid, { audio: toMediaSource(url), ptt: false, mimetype: mimetype || 'audio/mp4' }, sendOpts);
                     }
                     break;
 
                 case 'document':
-                    sentMsg = await sock.sendMessage(jid, { document: url, mimetype: mimetype || 'application/pdf', fileName: fileName || 'documento', caption: caption });
+                    sentMsg = await sock.sendMessage(jid, { document: toMediaSource(url), mimetype: mimetype || 'application/pdf', fileName: fileName || 'documento', caption: caption }, sendOpts);
                     break;
 
                 case 'sticker':
                     try {
                         const stickerBuffer = typeof url === 'string' ? await convertToSticker(url) : url; 
-                        sentMsg = await sock.sendMessage(jid, { sticker: stickerBuffer });
+                        sentMsg = await sock.sendMessage(jid, { sticker: stickerBuffer }, sendOpts);
                     } catch (stickerErr) {
-                        sentMsg = await sock.sendMessage(jid, { sticker: url });
+                        sentMsg = await sock.sendMessage(jid, { sticker: toMediaSource(url) }, sendOpts);
                     }
                     break;
 
@@ -460,7 +487,12 @@ export const sendMessage = async ({
                     break;
 
                 default:
-                    sentMsg = await sock.sendMessage(jid, { text: content || "" });
+                    sentMsg = await sock.sendMessage(jid, { text: content || "" }, sendOpts);
+            }
+
+            // Confirma também o ID real retornado pelo Baileys (cobre relayMessage/PIX/poll/card)
+            if (origin !== 'human_web' && sentMsg?.key?.id && sentMsg.key.id !== preMessageId) {
+                await aiStateStore.markAiSent(sessionId, sentMsg.key.id, origin);
             }
 
             return sentMsg;

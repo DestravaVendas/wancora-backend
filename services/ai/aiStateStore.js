@@ -1,0 +1,593 @@
+import { createClient } from '@supabase/supabase-js';
+import getRedisClient from '../redisClient.js';
+
+const supabase = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_KEY, {
+    auth: { persistSession: false }
+});
+
+// TTLs padrão (segundos)
+const SENT_ID_TTL_SEC = 600;                                                          // 10 min (anti-eco)
+const DEFAULT_HUMAN_PAUSE_TTL_SEC = Number(process.env.AI_HUMAN_PAUSE_TTL_SECONDS) || 14400; // 4 horas
+const PRESENCE_TTL_SEC = 12;                                                          // 12s (digitando/gravando)
+const TRANSCRIPT_TTL_SEC = 300;                                                       // 5 min
+const MEMORY_CACHE_TTL_SEC = 86400;                                                   // 24 horas
+const TURNS_TTL_SEC = 21600;                                                          // 6 horas
+const MAX_RECENT_TURNS = 6;                                                           // 3 trocas imediatas
+const CONFIG_CACHE_TTL_SEC = 60;                                                      // 60s
+const IGNORED_CACHE_TTL_SEC = 120;                                                    // 2 min
+
+// Fallback em RAM com expiração (usado apenas se Redis estiver indisponível)
+const ramStore = new Map();
+
+const ramSet = (key, value, ttlSec) => {
+    ramStore.set(key, { value, expiresAt: Date.now() + ttlSec * 1000 });
+};
+
+const ramGet = (key) => {
+    const entry = ramStore.get(key);
+    if (!entry) return null;
+    if (Date.now() > entry.expiresAt) {
+        ramStore.delete(key);
+        return null;
+    }
+    return entry.value;
+};
+
+const ramDel = (...keys) => {
+    for (const k of keys) ramStore.delete(k);
+};
+
+// Limpeza periódica do fallback RAM (evita crescimento indefinido)
+setInterval(() => {
+    const now = Date.now();
+    for (const [k, v] of ramStore.entries()) {
+        if (now > v.expiresAt) ramStore.delete(k);
+    }
+}, 60_000).unref();
+
+const getReadyRedis = () => {
+    const redis = getRedisClient();
+    return (redis && redis.status === 'ready') ? redis : null;
+};
+
+/**
+ * Normaliza JID ou telefone para uma chave canônica estável por contato.
+ * Ex: '5511999999999@s.whatsapp.net' -> '5511999999999'
+ * Ex: '123456789@lid' -> '123456789@lid'
+ */
+export const normalizeContactKey = (jidOrPhone) => {
+    if (!jidOrPhone) return '';
+    const str = String(jidOrPhone).trim();
+    if (str.includes('@lid')) {
+        return `${str.split('@')[0].split(':')[0]}@lid`;
+    }
+    if (str.includes('@g.us')) {
+        return `${str.split('@')[0]}@g.us`;
+    }
+    const digits = str.split('@')[0].split(':')[0].replace(/\D/g, '');
+    return digits || str;
+};
+
+// ============================================================================
+// 1. ANTI-ECO (IDs enviados pela IA / Automações)
+// ============================================================================
+export const markAiSent = async (sessionId, msgId, origin = 'ai') => {
+    if (!sessionId || !msgId) return;
+    const key = `ai:sent:${sessionId}:${msgId}`;
+    const redis = getReadyRedis();
+    if (redis) {
+        await redis.set(key, origin, 'EX', SENT_ID_TTL_SEC);
+    } else {
+        ramSet(key, origin, SENT_ID_TTL_SEC);
+    }
+};
+
+export const isAiSent = async (sessionId, msgId) => {
+    if (!sessionId || !msgId) return false;
+    const key = `ai:sent:${sessionId}:${msgId}`;
+    const redis = getReadyRedis();
+    if (redis) {
+        const val = await redis.get(key);
+        return Boolean(val);
+    }
+    return Boolean(ramGet(key));
+};
+
+// ============================================================================
+// 2. TRAVA DE PAUSA HUMANA (Celular ou Tela do Wancora CRM)
+// ============================================================================
+export const pauseAI = async (companyId, jidOrPhone, reason = 'human_phone', ttlSec = DEFAULT_HUMAN_PAUSE_TTL_SEC) => {
+    const contactKey = normalizeContactKey(jidOrPhone);
+    if (!companyId || !contactKey) return;
+    const key = `ai:paused:${companyId}:${contactKey}`;
+    const payload = JSON.stringify({ reason, pausedAt: Date.now() });
+    const redis = getReadyRedis();
+
+    if (redis) {
+        await redis.set(key, payload, 'EX', ttlSec);
+        // Cancela qualquer buffer de debounce pendente da IA para este contato
+        const listKey = `ai_buffer_list:${companyId}:${contactKey}`;
+        const timeKey = `ai_buffer_time:${companyId}:${contactKey}`;
+        await redis.del(listKey, timeKey);
+    } else {
+        ramSet(key, payload, ttlSec);
+    }
+};
+
+export const resumeAI = async (companyId, jidOrPhone) => {
+    const contactKey = normalizeContactKey(jidOrPhone);
+    if (!companyId || !contactKey) return;
+    const key = `ai:paused:${companyId}:${contactKey}`;
+    const redis = getReadyRedis();
+    if (redis) {
+        await redis.del(key);
+    } else {
+        ramDel(key);
+    }
+};
+
+export const isAIPaused = async (companyId, jidOrPhone) => {
+    const contactKey = normalizeContactKey(jidOrPhone);
+    if (!companyId || !contactKey) return { paused: false, reason: null };
+    const key = `ai:paused:${companyId}:${contactKey}`;
+    const redis = getReadyRedis();
+    const raw = redis ? await redis.get(key) : ramGet(key);
+    if (!raw) return { paused: false, reason: null };
+    try {
+        const parsed = JSON.parse(raw);
+        return { paused: true, reason: parsed.reason || 'paused' };
+    } catch {
+        return { paused: true, reason: 'paused' };
+    }
+};
+
+// ============================================================================
+// 3. OBSERVADOR DE PRESENÇA (composing / recording)
+// ============================================================================
+export const setClientPresence = async (companyId, jidOrPhone, state) => {
+    const contactKey = normalizeContactKey(jidOrPhone);
+    if (!companyId || !contactKey) return;
+    const key = `ai:presence:${companyId}:${contactKey}`;
+    const redis = getReadyRedis();
+
+    if (state === 'composing' || state === 'recording') {
+        if (redis) {
+            await redis.set(key, state, 'EX', PRESENCE_TTL_SEC);
+        } else {
+            ramSet(key, state, PRESENCE_TTL_SEC);
+        }
+    } else {
+        if (redis) {
+            await redis.del(key);
+        } else {
+            ramDel(key);
+        }
+    }
+};
+
+export const isClientActive = async (companyId, jidOrPhone) => {
+    const contactKey = normalizeContactKey(jidOrPhone);
+    if (!companyId || !contactKey) return false;
+    const key = `ai:presence:${companyId}:${contactKey}`;
+    const redis = getReadyRedis();
+    const val = redis ? await redis.get(key) : ramGet(key);
+    return val === 'composing' || val === 'recording';
+};
+
+// ============================================================================
+// 4. PONTE DIRETA DE TRANSCRIÇÃO (RAM/Redis — Sem ler tabela `messages`)
+// ============================================================================
+export const markTranscriptPending = async (msgId) => {
+    if (!msgId) return;
+    const key = `ai:transcript_pending:${msgId}`;
+    const redis = getReadyRedis();
+    if (redis) await redis.set(key, '1', 'EX', 60);
+    else ramSet(key, '1', 60);
+};
+
+export const setTranscript = async (msgId, text) => {
+    if (!msgId) return;
+    const key = `ai:transcript:${msgId}`;
+    const pendingKey = `ai:transcript_pending:${msgId}`;
+    const redis = getReadyRedis();
+    if (redis) {
+        if (text) await redis.set(key, text, 'EX', TRANSCRIPT_TTL_SEC);
+        await redis.del(pendingKey);
+    } else {
+        if (text) ramSet(key, text, TRANSCRIPT_TTL_SEC);
+        ramDel(pendingKey);
+    }
+};
+
+export const getTranscript = async (msgId) => {
+    if (!msgId) return null;
+    const key = `ai:transcript:${msgId}`;
+    const redis = getReadyRedis();
+    return redis ? await redis.get(key) : ramGet(key);
+};
+
+export const isTranscriptPending = async (msgId) => {
+    if (!msgId) return false;
+    const key = `ai:transcript_pending:${msgId}`;
+    const redis = getReadyRedis();
+    const val = redis ? await redis.get(key) : ramGet(key);
+    return Boolean(val);
+};
+
+// ============================================================================
+// 5. MEMÓRIA RESUMIDA DO LEAD (`ai_lead_memories` + Cache Redis)
+// ============================================================================
+export const getLeadMemory = async (companyId, jidOrPhone) => {
+    const contactKey = normalizeContactKey(jidOrPhone);
+    if (!companyId || !contactKey) return { contactKey, leadName: '', summary: '', lastInteractionAt: null };
+
+    const key = `ai:memory:${companyId}:${contactKey}`;
+    const redis = getReadyRedis();
+    const cached = redis ? await redis.get(key) : ramGet(key);
+
+    if (cached) {
+        try {
+            return JSON.parse(cached);
+        } catch {}
+    }
+
+    // Cache miss: busca apenas na tabela dedicada `ai_lead_memories` (NUNCA em `messages`)
+    try {
+        const { data, error } = await supabase
+            .from('ai_lead_memories')
+            .select('contact_key, lead_name, summary, last_interaction_at')
+            .eq('company_id', companyId)
+            .eq('contact_key', contactKey)
+            .maybeSingle();
+
+        if (!error && data) {
+            const mem = {
+                contactKey: data.contact_key,
+                leadName: data.lead_name || '',
+                summary: data.summary || '',
+                lastInteractionAt: data.last_interaction_at || null
+            };
+            const serialized = JSON.stringify(mem);
+            if (redis) await redis.set(key, serialized, 'EX', MEMORY_CACHE_TTL_SEC);
+            else ramSet(key, serialized, MEMORY_CACHE_TTL_SEC);
+            return mem;
+        }
+    } catch (e) {
+        console.warn(`⚠️ [AI STATE] Falha ao ler ai_lead_memories (${contactKey}):`, e.message);
+    }
+
+    return { contactKey, leadName: '', summary: '', lastInteractionAt: null };
+};
+
+export const saveLeadMemory = async (companyId, jidOrPhone, { leadName, summary }) => {
+    const contactKey = normalizeContactKey(jidOrPhone);
+    if (!companyId || !contactKey) return;
+
+    const nowIso = new Date().toISOString();
+    const mem = {
+        contactKey,
+        leadName: (leadName || '').slice(0, 120),
+        summary: (summary || '').slice(0, 600),
+        lastInteractionAt: nowIso
+    };
+
+    const key = `ai:memory:${companyId}:${contactKey}`;
+    const serialized = JSON.stringify(mem);
+    const redis = getReadyRedis();
+    if (redis) await redis.set(key, serialized, 'EX', MEMORY_CACHE_TTL_SEC);
+    else ramSet(key, serialized, MEMORY_CACHE_TTL_SEC);
+
+    // Write-behind assíncrono na tabela dedicada `ai_lead_memories`
+    supabase
+        .from('ai_lead_memories')
+        .upsert({
+            company_id: companyId,
+            contact_key: contactKey,
+            lead_name: mem.leadName || null,
+            summary: mem.summary,
+            last_interaction_at: nowIso,
+            updated_at: nowIso
+        }, { onConflict: 'company_id, contact_key' })
+        .then(({ error }) => {
+            if (error) console.warn(`⚠️ [AI STATE] Erro ao persistir ai_lead_memories:`, error.message);
+        })
+        .catch(() => {});
+};
+
+// ============================================================================
+// 6. TURNOS IMEDIATOS NO REDIS (Máx 6 entradas — fluidez sem ler `messages`)
+// ============================================================================
+export const appendSessionTurn = async (companyId, jidOrPhone, role, text) => {
+    const contactKey = normalizeContactKey(jidOrPhone);
+    if (!companyId || !contactKey || !text) return;
+
+    const key = `ai:turns:${companyId}:${contactKey}`;
+    const entry = JSON.stringify({ role, text: String(text).slice(0, 1200), ts: Date.now() });
+    const redis = getReadyRedis();
+
+    if (redis) {
+        await redis.rpush(key, entry);
+        await redis.ltrim(key, -MAX_RECENT_TURNS, -1);
+        await redis.expire(key, TURNS_TTL_SEC);
+    } else {
+        const list = ramGet(key) || [];
+        list.push(entry);
+        const trimmed = list.slice(-MAX_RECENT_TURNS);
+        ramSet(key, trimmed, TURNS_TTL_SEC);
+    }
+};
+
+export const getRecentTurns = async (companyId, jidOrPhone) => {
+    const contactKey = normalizeContactKey(jidOrPhone);
+    if (!companyId || !contactKey) return [];
+
+    const key = `ai:turns:${companyId}:${contactKey}`;
+    const redis = getReadyRedis();
+    const rawList = redis ? await redis.lrange(key, 0, -1) : (ramGet(key) || []);
+
+    return rawList.map(item => {
+        try { return JSON.parse(item); } catch { return null; }
+    }).filter(Boolean);
+};
+
+// ============================================================================
+// 7. CACHE DE CONFIGURAÇÃO DA EMPRESA (Agentes + ai_config) & BLACKLIST
+// ============================================================================
+export const getCompanyAIConfig = async (companyId) => {
+    if (!companyId) return { agents: [], aiConfig: null };
+    const key = `ai:config:${companyId}`;
+    const redis = getReadyRedis();
+    const cached = redis ? await redis.get(key) : ramGet(key);
+
+    if (cached) {
+        try { return JSON.parse(cached); } catch {}
+    }
+
+    const [agentsRes, companyRes] = await Promise.all([
+        supabase.from('agents').select('*').eq('company_id', companyId).eq('is_active', true),
+        supabase.from('companies').select('ai_config').eq('id', companyId).maybeSingle()
+    ]);
+
+    const bundle = {
+        agents: agentsRes.data || [],
+        aiConfig: companyRes.data?.ai_config || null
+    };
+
+    const serialized = JSON.stringify(bundle);
+    if (redis) await redis.set(key, serialized, 'EX', CONFIG_CACHE_TTL_SEC);
+    else ramSet(key, serialized, CONFIG_CACHE_TTL_SEC);
+
+    return bundle;
+};
+
+export const invalidateCompanyAIConfig = async (companyId) => {
+    if (!companyId) return;
+    const key = `ai:config:${companyId}`;
+    const cbKey = `ai:key_invalid:${companyId}`;
+    const redis = getReadyRedis();
+    if (redis) await redis.del(key, cbKey);
+    else ramDel(key, cbKey);
+};
+
+export const markKeyInvalid = async (companyId, ttlSec = 600) => {
+    if (!companyId) return;
+    const key = `ai:key_invalid:${companyId}`;
+    const redis = getReadyRedis();
+    if (redis) await redis.set(key, '1', 'EX', ttlSec);
+    else ramSet(key, '1', ttlSec);
+};
+
+export const isKeyInvalid = async (companyId) => {
+    if (!companyId) return false;
+    const key = `ai:key_invalid:${companyId}`;
+    const redis = getReadyRedis();
+    const val = redis ? await redis.get(key) : ramGet(key);
+    return val === '1';
+};
+
+export const isContactIgnored = async (companyId, jid) => {
+    const contactKey = normalizeContactKey(jid);
+    if (!companyId || !contactKey) return false;
+    const key = `ai:ignored:${companyId}:${contactKey}`;
+    const redis = getReadyRedis();
+    const cached = redis ? await redis.get(key) : ramGet(key);
+
+    if (cached !== null && cached !== undefined) {
+        return cached === '1';
+    }
+
+    try {
+        const { data } = await supabase
+            .from('contacts')
+            .select('is_ignored')
+            .eq('company_id', companyId)
+            .eq('jid', jid)
+            .maybeSingle();
+
+        const flag = data?.is_ignored ? '1' : '0';
+        if (redis) await redis.set(key, flag, 'EX', IGNORED_CACHE_TTL_SEC);
+        else ramSet(key, flag, IGNORED_CACHE_TTL_SEC);
+        return flag === '1';
+    } catch {
+        return false;
+    }
+};
+
+// ============================================================================
+// 8. WHITELIST / PASSE DE AUTORIZAÇÃO DE IA (Campanhas & Leads Específicos)
+// ============================================================================
+const DEFAULT_ALLOW_TTL_SEC = 86400 * 7; // 7 dias padrão
+const NEGATIVE_ALLOW_CACHE_TTL_SEC = 120; // 2 min para cache negativo (evita query repetida)
+
+export const authorizeLead = async (companyId, jidOrPhone, opts = {}) => {
+    const contactKey = normalizeContactKey(jidOrPhone);
+    if (!companyId || !contactKey) return null;
+
+    const {
+        source = 'manual',
+        campaignId = null,
+        campaignName = null,
+        agentId = null,
+        offerContext = null,
+        ttlSeconds = DEFAULT_ALLOW_TTL_SEC
+    } = opts;
+
+    const safeTtl = Math.max(60, Math.min(Number(ttlSeconds) || DEFAULT_ALLOW_TTL_SEC, 86400 * 90));
+    const expiresAt = Date.now() + safeTtl * 1000;
+    const payload = {
+        authorized: true,
+        source,
+        campaignId,
+        campaignName,
+        agentId,
+        offerContext: offerContext ? String(offerContext).slice(0, 800) : null,
+        expiresAt
+    };
+
+    const key = `ai:allow:${companyId}:${contactKey}`;
+    const serialized = JSON.stringify(payload);
+    const redis = getReadyRedis();
+    if (redis) {
+        await redis.set(key, serialized, 'EX', safeTtl);
+    } else {
+        ramSet(key, serialized, safeTtl);
+    }
+
+    // Persiste em ai_lead_memories para sobreviver a restart do Redis
+    try {
+        await supabase.from('ai_lead_memories').upsert({
+            company_id: companyId,
+            contact_key: contactKey,
+            ai_authorized_until: new Date(expiresAt).toISOString(),
+            ai_auth_source: source,
+            ai_auth_campaign_id: campaignId,
+            ai_auth_campaign_name: campaignName,
+            ai_auth_agent_id: agentId,
+            ai_auth_context: payload.offerContext,
+            updated_at: new Date().toISOString()
+        }, { onConflict: 'company_id,contact_key' });
+    } catch {
+        // Falha silenciosa se migration ainda não foi aplicada (Redis mantém ativo)
+    }
+
+    return payload;
+};
+
+export const revokeLeadAuthorization = async (companyId, jidOrPhone) => {
+    const contactKey = normalizeContactKey(jidOrPhone);
+    if (!companyId || !contactKey) return;
+
+    const key = `ai:allow:${companyId}:${contactKey}`;
+    const redis = getReadyRedis();
+    if (redis) {
+        await redis.set(key, 'NONE', 'EX', NEGATIVE_ALLOW_CACHE_TTL_SEC);
+    } else {
+        ramSet(key, 'NONE', NEGATIVE_ALLOW_CACHE_TTL_SEC);
+    }
+
+    try {
+        await supabase.from('ai_lead_memories')
+            .update({
+                ai_authorized_until: null,
+                ai_auth_source: null,
+                ai_auth_campaign_id: null,
+                ai_auth_campaign_name: null,
+                ai_auth_agent_id: null,
+                ai_auth_context: null,
+                updated_at: new Date().toISOString()
+            })
+            .eq('company_id', companyId)
+            .eq('contact_key', contactKey);
+    } catch {
+        // Silencioso
+    }
+};
+
+export const getLeadAuthorization = async (companyId, jidOrPhone) => {
+    const contactKey = normalizeContactKey(jidOrPhone);
+    if (!companyId || !contactKey) return { authorized: false };
+
+    const key = `ai:allow:${companyId}:${contactKey}`;
+    const redis = getReadyRedis();
+    const cached = redis ? await redis.get(key) : ramGet(key);
+
+    if (cached === 'NONE') {
+        return { authorized: false };
+    }
+
+    if (cached) {
+        try {
+            const parsed = JSON.parse(cached);
+            if (parsed.authorized && (!parsed.expiresAt || parsed.expiresAt > Date.now())) {
+                return parsed;
+            }
+        } catch {}
+    }
+
+    // Cache miss: consulta leve na tabela dedicada ai_lead_memories
+    try {
+        const { data } = await supabase
+            .from('ai_lead_memories')
+            .select('ai_authorized_until, ai_auth_source, ai_auth_campaign_id, ai_auth_campaign_name, ai_auth_agent_id, ai_auth_context')
+            .eq('company_id', companyId)
+            .eq('contact_key', contactKey)
+            .maybeSingle();
+
+        if (data?.ai_authorized_until) {
+            const expiresAt = new Date(data.ai_authorized_until).getTime();
+            const remainingSec = Math.floor((expiresAt - Date.now()) / 1000);
+            if (remainingSec > 0) {
+                const payload = {
+                    authorized: true,
+                    source: data.ai_auth_source || 'manual',
+                    campaignId: data.ai_auth_campaign_id || null,
+                    campaignName: data.ai_auth_campaign_name || null,
+                    agentId: data.ai_auth_agent_id || null,
+                    offerContext: data.ai_auth_context || null,
+                    expiresAt
+                };
+                const serialized = JSON.stringify(payload);
+                if (redis) await redis.set(key, serialized, 'EX', remainingSec);
+                else ramSet(key, serialized, remainingSec);
+                return payload;
+            }
+        }
+    } catch {
+        // Silencioso (ex: colunas ainda não migradas)
+    }
+
+    // Grava cache negativo curto para manter hot path O(1) no Redis
+    if (redis) await redis.set(key, 'NONE', 'EX', NEGATIVE_ALLOW_CACHE_TTL_SEC);
+    else ramSet(key, 'NONE', NEGATIVE_ALLOW_CACHE_TTL_SEC);
+
+    return { authorized: false };
+};
+
+export const aiStateStore = {
+    normalizeContactKey,
+    markAiSent,
+    isAiSent,
+    pauseAI,
+    resumeAI,
+    isAIPaused,
+    setClientPresence,
+    isClientActive,
+    markTranscriptPending,
+    setTranscript,
+    getTranscript,
+    isTranscriptPending,
+    getLeadMemory,
+    saveLeadMemory,
+    appendSessionTurn,
+    getRecentTurns,
+    getCompanyAIConfig,
+    invalidateCompanyAIConfig,
+    markKeyInvalid,
+    isKeyInvalid,
+    isContactIgnored,
+    authorizeLead,
+    revokeLeadAuthorization,
+    getLeadAuthorization
+};
+
+export default aiStateStore;

@@ -111,18 +111,19 @@ app.use(helmet({
     crossOriginResourcePolicy: { policy: "cross-origin" }
 }));
 
-// Configuração do CORS Restrito
+// Configuração do CORS Restrito (Comparação Exata)
 const allowedOrigins = [
     process.env.FRONTEND_URL || 'https://wancora-crm.netlify.app',
     'http://localhost:3000',
     'http://127.0.0.1:3000'
-];
+].map(o => o.replace(/\/$/, ''));
 
 app.use(cors({
     origin: (origin, callback) => {
         // Permite requisições sem origem (como aplicativos mobile, curl ou conexões locais do servidor)
         if (!origin) return callback(null, true);
-        if (allowedOrigins.includes(origin) || allowedOrigins.some(o => origin.startsWith(o))) {
+        const normalizedOrigin = origin.replace(/\/$/, '');
+        if (allowedOrigins.includes(normalizedOrigin)) {
             return callback(null, true);
         }
         return callback(new Error('Bloqueado por política de CORS: Origem não permitida.'));
@@ -137,6 +138,24 @@ app.use(express.urlencoded({ extended: true, limit: '2mb' }));
 // --- RATE LIMIT GLOBAL (SECURITY PATCH: REDIS EXPOSITION PROGRESSIVE) ---
 app.use('/api', redisApiLimiter);
 
+// Health Check de Infraestrutura (Render/AWS) e API (Monitoramento do Frontend / SystemHealth)
+app.get('/', (req, res) => {
+    res.status(200).send({ status: 'online', uptime: process.uptime(), service: 'Wancora Backend' });
+});
+
+app.get('/health', (req, res) => {
+    res.status(200).json({ status: 'online', timestamp: new Date().toISOString() });
+});
+
+app.get('/api/v1/health', (req, res) => {
+    res.status(200).json({ 
+        status: 'online', 
+        timestamp: new Date().toISOString(),
+        service: 'Wancora API',
+        version: pkg.version // Lido dinamicamente do package.json
+    });
+});
+
 // Montagem das Rotas (Sempre montadas para compatibilidade, mas o tráfego 
 // deve ser roteado pelo Proxy apenas para máquinas da Role "web" ou "monolith")
 app.use('/api/v1/session', sessionRoutes);
@@ -148,27 +167,8 @@ app.use('/api/v1/cloud', cloudRoutes);
 // Sentry Error Handler (Antes do nosso handler customizado)
 Sentry.setupExpressErrorHandler(app);
 
-// [FIX] Rota de Health Check da API (Monitoramento do Frontend / SystemHealth)
-app.get('/api/v1/health', (req, res) => {
-    res.status(200).json({ 
-        status: 'online', 
-        timestamp: new Date().toISOString(),
-        service: 'Wancora API',
-        version: pkg.version // Lido dinamicamente do package.json
-    });
-});
-
 // Handler Global de Erros (NOVO)
 app.use(errorHandler);
-
-// Health Check de Infraestrutura (Render/AWS) - Mantido na raiz
-app.get('/', (req, res) => {
-  res.status(200).send({ status: 'online', uptime: process.uptime(), service: 'Wancora Backend' });
-});
-
-app.get('/health', (req, res) => {
-    res.status(200).json({ status: 'online', timestamp: new Date().toISOString() });
-});
 
 /**
  * 🔄 AUTO-RECONNECT

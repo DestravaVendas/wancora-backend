@@ -73,14 +73,16 @@ const formatMessage = (template, app, rule, recipientName, recipientPhone) => {
 const processReminders = async () => {
     const redis = getRedisClient();
     const LOCK_KEY = 'worker:agenda:lock';
-    // TTL Ajustado: 55s (Para rodar a cada minuto sem colisão)
-    const LOCK_TTL = 55; 
+    // TTL Ajustado: 180s para suportar delays anti-ban sem expiração prematura
+    const LOCK_TTL = 180;
+    let lockAcquired = false;
 
     try {
         // Mutex Distribuído (Redis)
         if (redis) {
             const acquired = await redis.set(LOCK_KEY, 'LOCKED', 'EX', LOCK_TTL, 'NX');
-            if (!acquired) return; // Já tem outro worker rodando
+            if (!acquired) return; // Já tem outro worker rodando (não libera lock alheio no finally)
+            lockAcquired = true;
         }
 
         const now = new Date();
@@ -237,11 +239,11 @@ const processReminders = async () => {
                 let config = app.custom_notification_config;
                 let ruleData = app.availability_rules;
 
-                if (!config && ruleData?.notification_config) {
+                if (!config?.lead_notifications && ruleData?.notification_config) {
                     config = ruleData.notification_config;
                 }
 
-                if (!config) {
+                if (!config?.lead_notifications) {
                     const { data: rules } = await supabase.from('availability_rules')
                         .select('notification_config, meeting_url, event_location_details, timezone')
                         .eq('company_id', app.company_id)
@@ -374,7 +376,7 @@ const processReminders = async () => {
     } catch (e) {
         console.error("❌ [Agenda Worker] Falha crítica:", e);
     } finally {
-        if (redis) {
+        if (redis && lockAcquired) {
             await redis.del(LOCK_KEY);
         }
     }

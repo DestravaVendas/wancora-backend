@@ -1,12 +1,12 @@
 
 import { upsertContact, upsertContactsBulk, normalizeJid } from '../../crm/sync.js';
 import { createClient } from '@supabase/supabase-js';
-import getRedisClient from '../../redisClient.js';
+import { aiStateStore } from '../../ai/aiStateStore.js';
 
-const supabase = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_KEY);
+const supabase = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_KEY, {
+    auth: { persistSession: false }
+});
 const presenceDebounce = new Map();
-global.aiTypingMap = global.aiTypingMap || new Map();
-const redis = getRedisClient();
 
 /**
  * Processa atualizações de presença (Online/Visto por ultimo)
@@ -33,26 +33,16 @@ export const handlePresenceUpdate = async (presenceUpdate, companyId) => {
 
     const jid = normalizeJid(id);
 
-    if (presences[presenceUpdate.id]) {
-        const lastKnown = presences[presenceUpdate.id].lastKnownPresence;
+    const rawPresence = presences?.[presenceUpdate.id] || Object.values(presences || {})[0];
+    if (rawPresence) {
+        const lastKnown = rawPresence.lastKnownPresence;
         const isOnline = lastKnown === 'composing' || lastKnown === 'recording' || lastKnown === 'available';
-        const isTyping = lastKnown === 'composing' || lastKnown === 'recording';
-        
-        // --- ANTI-ATROPELAMENTO IA (TYPING DEBOUNCE) ---
-        const typingKey = `ai_typing:${companyId}:${jid}`;
-        if (isTyping) {
-            if (redis) {
-                // Seta flag de digitação com TTL de 15s (segurança)
-                redis.set(typingKey, '1', 'EX', 15).catch(() => {});
-            } else {
-                global.aiTypingMap.set(typingKey, Date.now() + 15000);
-            }
-        } else if (lastKnown === 'paused' || lastKnown === 'available' || lastKnown === 'unavailable') {
-            if (redis) {
-                redis.del(typingKey).catch(() => {});
-            } else {
-                global.aiTypingMap.delete(typingKey);
-            }
+
+        // 🛡️ [PISTA 1 — OBSERVADOR DE PRESENÇA]
+        // Registra 'composing' / 'recording' no Redis via aiStateStore para a IA aguardar o cliente terminar
+        aiStateStore.setClientPresence(companyId, jid, lastKnown).catch(() => {});
+        if (presenceUpdate.id && presenceUpdate.id !== jid) {
+            aiStateStore.setClientPresence(companyId, normalizeJid(presenceUpdate.id), lastKnown).catch(() => {});
         }
         
         // --- DEBOUNCE PARA EVITAR PISCAR (ONLINE/OFFLINE) ---
@@ -125,14 +115,13 @@ export const handleContactsUpsert = async (contacts, companyId) => {
             const isFromBook = !!c.name;
             const bestName = c.name || c.notify || c.verifiedName;
             
-            const purePhone = jid.split('@')[0].replace(/\D/g, ''); 
+            const purePhone = jid.includes('@lid') ? null : jid.split('@')[0].replace(/\D/g, ''); 
             
             const contactData = {
                 jid: jid,
-                phone: purePhone,
+                ...(purePhone ? { phone: purePhone } : {}),
                 company_id: companyId,
-                updated_at: new Date(),
-                is_ignored: !jid.includes('@g.us') // 🛡️ SILENT SYNC: Força como ignorado no bulk inicial para a Triagem (exceto grupos)
+                updated_at: new Date()
             };
 
             if (isFromBook) contactData.name = bestName;
