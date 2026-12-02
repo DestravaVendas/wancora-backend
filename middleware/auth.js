@@ -41,6 +41,7 @@ export const requireAuth = async (req, res, next) => {
         // Injeta empresa e role confiáveis do banco na requisição
         req.user.companyId = profile.company_id;
         req.user.role = profile.role;
+        req.companyId = profile.company_id;
 
         // Se o cliente forneceu companyId, este DEVE ser idêntico ao do perfil associado
         const clientCompanyId = req.body?.companyId || req.query?.companyId || req.headers['x-company-id'];

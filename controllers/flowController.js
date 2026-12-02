@@ -14,7 +14,7 @@ const supabase = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_KEY
 
 export const listFlows = async (req, res) => {
     try {
-        const companyId = req.companyId;
+        const companyId = req.user?.companyId || req.companyId;
         const { data, error } = await supabase
             .from('campaign_flows')
             .select('id, name, description, objective, status, version, session_id, anti_ban_config, orchestrator_enabled, metrics, last_audited_at, created_at, updated_at')
@@ -31,7 +31,7 @@ export const listFlows = async (req, res) => {
 
 export const getFlowById = async (req, res) => {
     try {
-        const companyId = req.companyId;
+        const companyId = req.user?.companyId || req.companyId;
         const { id } = req.params;
 
         const [{ data: flow, error }, { data: versions }, { data: stepLogs }] = await Promise.all([
@@ -72,7 +72,7 @@ export const getFlowById = async (req, res) => {
 
 export const createFlow = async (req, res) => {
     try {
-        const companyId = req.companyId;
+        const companyId = req.user?.companyId || req.companyId;
         const parsed = CampaignFlowCreateSchema.safeParse(req.body);
         if (!parsed.success) {
             return res.status(400).json({ error: 'Payload inválido', details: parsed.error.flatten() });
@@ -119,7 +119,7 @@ export const createFlow = async (req, res) => {
 
 export const updateFlow = async (req, res) => {
     try {
-        const companyId = req.companyId;
+        const companyId = req.user?.companyId || req.companyId;
         const { id } = req.params;
         const parsed = CampaignFlowUpdateSchema.safeParse(req.body);
         if (!parsed.success) {
@@ -182,7 +182,7 @@ export const updateFlow = async (req, res) => {
 
 export const deleteFlow = async (req, res) => {
     try {
-        const companyId = req.companyId;
+        const companyId = req.user?.companyId || req.companyId;
         const { id } = req.params;
         const { error } = await supabase
             .from('campaign_flows')
@@ -199,7 +199,7 @@ export const deleteFlow = async (req, res) => {
 
 export const setFlowStatus = async (req, res) => {
     try {
-        const companyId = req.companyId;
+        const companyId = req.user?.companyId || req.companyId;
         const { id } = req.params;
         const { status } = req.body || {};
 
@@ -240,7 +240,7 @@ export const setFlowStatus = async (req, res) => {
 
 export const rollbackFlowVersion = async (req, res) => {
     try {
-        const companyId = req.companyId;
+        const companyId = req.user?.companyId || req.companyId;
         const { id } = req.params;
         const targetVersion = Number(req.body?.version);
 
@@ -305,7 +305,7 @@ export const rollbackFlowVersion = async (req, res) => {
 
 export const enrollLeads = async (req, res) => {
     try {
-        const companyId = req.companyId;
+        const companyId = req.user?.companyId || req.companyId;
         const { id } = req.params;
         const parsed = EnrollLeadsSchema.safeParse(req.body || {});
         if (!parsed.success) {
@@ -372,7 +372,7 @@ export const enrollLeads = async (req, res) => {
 
 export const dryRunFlow = async (req, res) => {
     try {
-        const companyId = req.companyId;
+        const companyId = req.user?.companyId || req.companyId;
         const { id } = req.params;
         const { nodes, edges, name, sampleLead } = req.body || {};
 
@@ -395,7 +395,7 @@ export const dryRunFlow = async (req, res) => {
 
 export const listFlowRuns = async (req, res) => {
     try {
-        const companyId = req.companyId;
+        const companyId = req.user?.companyId || req.companyId;
         const { id } = req.params;
         const { data: runs, error } = await supabase
             .from('campaign_flow_runs')
@@ -418,7 +418,7 @@ export const listFlowRuns = async (req, res) => {
 
 export const listSalesPools = async (req, res) => {
     try {
-        const companyId = req.companyId;
+        const companyId = req.user?.companyId || req.companyId;
         const { data: pools, error } = await supabase
             .from('sales_round_robin_pools')
             .select('*, members:sales_round_robin_members(*)')
@@ -434,7 +434,7 @@ export const listSalesPools = async (req, res) => {
 
 export const createSalesPool = async (req, res) => {
     try {
-        const companyId = req.companyId;
+        const companyId = req.user?.companyId || req.companyId;
         const parsed = SalesPoolCreateSchema.safeParse(req.body);
         if (!parsed.success) {
             return res.status(400).json({ error: 'Dados do pool inválidos', details: parsed.error.flatten() });
@@ -473,7 +473,7 @@ export const createSalesPool = async (req, res) => {
 
 export const updateSalesPool = async (req, res) => {
     try {
-        const companyId = req.companyId;
+        const companyId = req.user?.companyId || req.companyId;
         const { poolId } = req.params;
         const parsed = SalesPoolCreateSchema.partial().safeParse(req.body);
         if (!parsed.success) {
@@ -519,7 +519,7 @@ export const updateSalesPool = async (req, res) => {
 
 export const deleteSalesPool = async (req, res) => {
     try {
-        const companyId = req.companyId;
+        const companyId = req.user?.companyId || req.companyId;
         const { poolId } = req.params;
         const { error } = await supabase
             .from('sales_round_robin_pools')
