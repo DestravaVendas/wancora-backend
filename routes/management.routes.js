@@ -163,6 +163,16 @@ router.post("/ai/invalidate-cache", async (req, res) => {
     }
 });
 
+router.post("/ai/invalidate-ignored", async (req, res) => {
+    try {
+        const jids = Array.isArray(req.body?.jids) ? req.body.jids.slice(0, 1000) : [];
+        await aiStateStore.invalidateContactIgnored(req.user.companyId, jids);
+        return res.json({ success: true, count: jids.length });
+    } catch {
+        return res.status(500).json({ error: "Falha ao invalidar cache de contatos ignorados." });
+    }
+});
+
 // =============================================================================
 // 🔐 PROXY SEGURO GEMINI BYOK (Elimina NEXT_PUBLIC_GEMINI_API_KEY do Browser)
 // =============================================================================

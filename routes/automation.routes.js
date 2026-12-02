@@ -65,9 +65,8 @@ router.post('/appointments/confirm',
 );
 
 // --- ROTAS PROTEGIDAS (DASHBOARD) ---
-router.use(requireAuth);
-
-// Campanhas em Massa
-router.post("/campaigns/send", createCampaign);
+// Nota: requireAuth aplicado diretamente na rota (nunca router.use no prefixo raiz /api/v1,
+// para não interceptar rotas públicas de outros routers montados depois, como /cloud/google/callback).
+router.post("/campaigns/send", requireAuth, createCampaign);
 
 export default router;

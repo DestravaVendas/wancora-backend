@@ -83,22 +83,28 @@ export const listRemoteFolder = async (companyId, folderId = 'root') => {
     }));
 };
 
-// --- HELPER: Recursão para buscar filhos ---
-const fetchChildrenRecursively = async (drive, folderId, dbRecords, companyId) => {
+// --- HELPER: Recursão protegida para buscar filhos (limite de profundidade e itens) ---
+const MAX_DRIVE_RECURSION_DEPTH = 5;
+const MAX_DRIVE_IMPORT_ITEMS = 500;
+
+const fetchChildrenRecursively = async (drive, folderId, dbRecords, companyId, depth = 0) => {
+    if (depth >= MAX_DRIVE_RECURSION_DEPTH || dbRecords.length >= MAX_DRIVE_IMPORT_ITEMS) return;
     let pageToken = null;
     do {
+        if (dbRecords.length >= MAX_DRIVE_IMPORT_ITEMS) break;
         const q = `'${folderId}' in parents and trashed = false`;
         const res = await drive.files.list({
             q,
             fields: 'nextPageToken, files(id, name, mimeType, webViewLink, thumbnailLink, size, createdTime)',
             pageToken,
-            pageSize: 1000
+            pageSize: 100
         });
 
-        const files = res.data.files;
+        const files = res.data.files || [];
         pageToken = res.data.nextPageToken;
 
         for (const file of files) {
+            if (dbRecords.length >= MAX_DRIVE_IMPORT_ITEMS) break;
             const isFolder = file.mimeType === 'application/vnd.google-apps.folder';
             
             dbRecords.push({
@@ -116,8 +122,8 @@ const fetchChildrenRecursively = async (drive, folderId, dbRecords, companyId) =
             });
 
             if (isFolder) {
-                // Se for pasta, mergulha nela
-                await fetchChildrenRecursively(drive, file.id, dbRecords, companyId);
+                // Se for pasta, mergulha nela respeitando profundidade máxima
+                await fetchChildrenRecursively(drive, file.id, dbRecords, companyId, depth + 1);
             }
         }
     } while (pageToken);

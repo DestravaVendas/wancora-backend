@@ -413,6 +413,19 @@ export const isContactIgnored = async (companyId, jid) => {
     }
 };
 
+export const invalidateContactIgnored = async (companyId, jids = []) => {
+    if (!companyId) return;
+    const list = Array.isArray(jids) ? jids : [jids];
+    const keys = list
+        .map(j => normalizeContactKey(j))
+        .filter(Boolean)
+        .map(k => `ai:ignored:${companyId}:${k}`);
+    if (keys.length === 0) return;
+    const redis = getReadyRedis();
+    if (redis) await redis.del(...keys);
+    else ramDel(...keys);
+};
+
 // ============================================================================
 // 8. WHITELIST / PASSE DE AUTORIZAÇÃO DE IA (Campanhas & Leads Específicos)
 // ============================================================================
@@ -585,6 +598,7 @@ export const aiStateStore = {
     markKeyInvalid,
     isKeyInvalid,
     isContactIgnored,
+    invalidateContactIgnored,
     authorizeLead,
     revokeLeadAuthorization,
     getLeadAuthorization

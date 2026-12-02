@@ -256,6 +256,7 @@ export const sendFileToContact = async (req, res) => {
             caption: caption || fileName,
             fileName: fileName,
             mimetype: mimeType,
+            origin: 'human_web'
         };
 
         const tempName = `temp_${Date.now()}_${fileName}`;

@@ -3,6 +3,8 @@ import express from "express";
 import { createClient } from "@supabase/supabase-js";
 import { sendMessage, sendPollVote, sendReaction, deleteMessage, markChatAsRead, subscribeToPresence, refreshContactPic } from "../controllers/whatsappController.js";
 import { requireAuth, requireSessionTenant } from "../middleware/auth.js";
+import { validate } from "../middleware/validator.js";
+import { MessageSendSchema } from "../lib/schemas.js";
 import { normalizeJid } from "../utils/wppParsers.js";
 
 const router = express.Router();
@@ -13,8 +15,8 @@ const supabase = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_KEY
 router.use(requireAuth);
 router.use(requireSessionTenant);
 
-// Enviar Mensagem (Origem Humana via Tela do Wancora CRM)
-router.post("/send", async (req, res) => {
+// Enviar Mensagem (Origem Humana via Tela do Wancora CRM — validado via Zod)
+router.post("/send", validate(MessageSendSchema), async (req, res) => {
   const { 
       sessionId, to, text, type, url, caption, 
       poll, location, contact, product, card, ptt, mimetype, fileName

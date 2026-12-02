@@ -2,6 +2,7 @@
 import { upsertContact, upsertContactsBulk, normalizeJid } from '../../crm/sync.js';
 import { createClient } from '@supabase/supabase-js';
 import { aiStateStore } from '../../ai/aiStateStore.js';
+import { identityResolver } from '../pipelines/identityPipeline.js';
 
 const supabase = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_KEY, {
     auth: { persistSession: false }
@@ -15,19 +16,13 @@ export const handlePresenceUpdate = async (presenceUpdate, companyId) => {
     let id = presenceUpdate.id;
     const presences = presenceUpdate.presences;
 
-    // --- LID RESOLVER PARA PRESENÇA ---
+    // --- LID RESOLVER PARA PRESENÇA (com cache Redis/RAM via identityResolver) ---
     if (id.includes('@lid')) {
-        const { data } = await supabase
-            .from('identity_map')
-            .select('phone_jid')
-            .eq('lid_jid', normalizeJid(id))
-            .eq('company_id', companyId)
-            .maybeSingle();
-            
-        if (data?.phone_jid) {
-            id = data.phone_jid; 
+        const resolved = await identityResolver.resolveIdentity(normalizeJid(id), companyId);
+        if (resolved && !resolved.includes('@lid')) {
+            id = resolved;
         } else {
-            return; 
+            return;
         }
     }
 

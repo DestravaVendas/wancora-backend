@@ -1,5 +1,5 @@
 import { getContentType, normalizeJid, unwrapMessage, getBody } from '../../../utils/wppParsers.js';
-import { getAggregateVotesInPollMessage } from '@whiskeysockets/baileys';
+import { getAggregateVotesInPollMessage } from 'baileys';
 import { createClient } from '@supabase/supabase-js';
 import { Logger } from '../../../utils/logger.js';
 import { enqueueAIAfterDebounce } from '../../scheduler/aiQueue.js';
@@ -70,7 +70,29 @@ export const handleMessage = async (msg, sock, companyId, sessionId, isRealtime 
         }
 
         const isGroup = jid.includes('@g.us');
-        const participantJid = isGroup && unwrapped.key.participant ? normalizeJid(unwrapped.key.participant) : null;
+        let participantJid = isGroup && unwrapped.key.participant ? normalizeJid(unwrapped.key.participant) : null;
+        
+        // 🗺️ [BAILEYS v7 NATIVO] Aproveita remoteJidAlt / participantAlt (PN real em 0ms quando chega @lid)
+        const remoteJidAlt = unwrapped.key.remoteJidAlt ? normalizeJid(unwrapped.key.remoteJidAlt) : null;
+        if (!isGroup && jid.includes('@lid') && remoteJidAlt?.includes('@s.whatsapp.net')) {
+            const rawLid = jid;
+            jid = remoteJidAlt;
+            supabase.from('identity_map').upsert({
+                lid_jid: rawLid,
+                phone_jid: remoteJidAlt,
+                company_id: companyId
+            }, { onConflict: 'lid_jid, company_id' }).then(() => {}).catch(() => {});
+        }
+        const participantAlt = unwrapped.key.participantAlt ? normalizeJid(unwrapped.key.participantAlt) : null;
+        if (isGroup && participantJid?.includes('@lid') && participantAlt?.includes('@s.whatsapp.net')) {
+            const rawPartLid = participantJid;
+            participantJid = participantAlt;
+            supabase.from('identity_map').upsert({
+                lid_jid: rawPartLid,
+                phone_jid: participantAlt,
+                company_id: companyId
+            }, { onConflict: 'lid_jid, company_id' }).then(() => {}).catch(() => {});
+        }
         
         const fromMe = unwrapped.key.fromMe;
         const pushName = forcedName || unwrapped.pushName;
@@ -94,9 +116,9 @@ export const handleMessage = async (msg, sock, companyId, sessionId, isRealtime 
             const poll = unwrapped.message[type];
             normalizedType = 'poll';
             normalizedContent = JSON.stringify({
-                name: poll.name,
-                options: poll.options.map(o => o.optionName),
-                selectableOptionsCount: poll.selectableOptionsCount
+                name: poll?.name || 'Enquete',
+                options: (poll?.options || []).map(o => o.optionName),
+                selectableOptionsCount: poll?.selectableOptionsCount || 1
             });
         } else if (type === 'locationMessage' || type === 'liveLocationMessage') {
             const loc = unwrapped.message[type];
@@ -169,7 +191,7 @@ export const handleMessage = async (msg, sock, companyId, sessionId, isRealtime 
                 } else {
                     // Se for áudio/PTT, inicia transcrição direta RAM -> Redis em paralelo (zero Storage/DB)
                     if (type === 'audioMessage' || type === 'pttMessage') {
-                        mediaPipeline.transcribeAudioDirectToRedis(msgId, unwrapped, companyId).catch(() => {});
+                        mediaPipeline.transcribeAudioDirectToRedis(msgId, unwrapped, companyId, sock).catch(() => {});
                     }
 
                     // Dispara imediatamente para o Debounce/Observador no Redis

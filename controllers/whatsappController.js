@@ -11,7 +11,7 @@ import {
 } from '../services/baileys/community.js';
 import { fetchCatalog } from '../services/baileys/catalog.js';
 import { normalizeJid } from '../utils/wppParsers.js';
-import { proto } from '@whiskeysockets/baileys';
+import { proto } from 'baileys';
 import { runCampaignStress, runAIStress } from '../utils/stressTest.js';
 
 const supabase = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_KEY, {
@@ -392,6 +392,12 @@ export const refreshContactPic = async (req, res) => {
             
             if (mapData?.phone_jid) {
                 targetJid = mapData.phone_jid;
+            } else if (session.sock.signalRepository?.lidMapping?.getPNForLID) {
+                // Fallback nativo Baileys v7: consulta mapeamento interno Signal LID -> PN
+                const nativePn = await session.sock.signalRepository.lidMapping.getPNForLID(targetJid).catch(() => null);
+                if (nativePn) {
+                    targetJid = normalizeJid(nativePn);
+                }
             }
         }
 

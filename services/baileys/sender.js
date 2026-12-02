@@ -1,5 +1,5 @@
 import { sessions } from './connection.js';
-import { delay, generateWAMessageFromContent, proto } from '@whiskeysockets/baileys';
+import { delay, generateWAMessageFromContent, proto } from 'baileys';
 import { Sticker, StickerTypes } from 'wa-sticker-formatter';
 import { normalizeJid } from '../../utils/wppParsers.js';
 import { assertSafeExternalUrl } from '../../utils/urlGuard.js';
@@ -7,6 +7,7 @@ import { convertAudioToOpus } from '../../utils/audioConverter.js';
 import { transcribeAudio } from '../../services/ai/transcriber.js';
 import { getFileBuffer } from '../../services/google/driveService.js';
 import { aiStateStore } from '../ai/aiStateStore.js';
+import getRedisClient from '../redisClient.js';
 import { createClient } from "@supabase/supabase-js";
 import crypto from 'crypto';
 import sharp from 'sharp';
@@ -186,12 +187,22 @@ export const sendMessage = async ({
                 throw new Error("Conexão com WhatsApp perdida durante o processo de envio.");
             }
 
-            // [FIX BRASIL] Validação de existência para corrigir 9º dígito
+            // [FIX BRASIL] Validação de existência para corrigir 9º dígito (com cache Redis 24h para evitar flood na Meta)
             if (jid.startsWith('55') && jid.includes('@s.whatsapp.net')) {
                 try {
-                    const [result] = await sock.onWhatsApp(jid);
-                    if (result && result.exists) {
-                        jid = result.jid; 
+                    const redis = getRedisClient();
+                    const cacheKey = `wa:onwhatsapp:${jid}`;
+                    let cachedJid = (redis && redis.status === 'ready') ? await redis.get(cacheKey) : null;
+                    if (cachedJid) {
+                        jid = cachedJid;
+                    } else {
+                        const [result] = await sock.onWhatsApp(jid);
+                        if (result && result.exists && result.jid) {
+                            jid = result.jid;
+                            if (redis && redis.status === 'ready') {
+                                await redis.set(cacheKey, jid, 'EX', 86400);
+                            }
+                        }
                     }
                 } catch (e) {}
             }
@@ -244,74 +255,68 @@ export const sendMessage = async ({
             }
 
             // --- CÁLCULO DE DELAY ANTI-BAN (MARGENS HUMANAS REAIS) ---
-            // Defaults calibrados para imitar digitação humana sem acionar detecção de bot.
-            // Valores abaixo de ~8s em rajadas são os principais gatilhos de banimento.
-            const minDelay = timingConfig?.min_delay_seconds
-                ? timingConfig.min_delay_seconds * 1000
-                : 15000; // Padrão mínimo: 15s entre envios
-            const maxDelay = timingConfig?.max_delay_seconds
-                ? timingConfig.max_delay_seconds * 1000
-                : 45000; // Padrão máximo: 45s (simula leitura + resposta humana)
+            // Envio humano direto pela tela do Wancora CRM (origin === 'human_web') é imediato:
+            // o atendente já digitou no teclado e não pode ficar preso 15-45s (evita também timeout no proxy do Netlify).
+            if (origin !== 'human_web') {
+                const minDelay = timingConfig?.min_delay_seconds
+                    ? timingConfig.min_delay_seconds * 1000
+                    : 15000; // Padrão mínimo: 15s entre envios
+                const maxDelay = timingConfig?.max_delay_seconds
+                    ? timingConfig.max_delay_seconds * 1000
+                    : 45000; // Padrão máximo: 45s (simula leitura + resposta humana)
 
-            // Garante que max >= min
-            const safeMin = Math.max(minDelay, 5000);  // Hard floor: nunca < 5s
-            const safeMax = Math.max(maxDelay, safeMin);
+                // Garante que max >= min
+                const safeMin = Math.max(minDelay, 5000);  // Hard floor: nunca < 5s
+                const safeMax = Math.max(maxDelay, safeMin);
 
-            // 1. Pausa pré-presença: simula o tempo de "ler a mensagem antes de responder"
-            const prePresenceDelay = randomDelay(
-                Math.floor(safeMin * 0.35),  // ~35% do min (ex: 5.25s a 15s)
-                Math.floor(safeMin * 0.60)   // ~60% do min
-            );
-            await delay(prePresenceDelay);
+                // 1. Pausa pré-presença: simula o tempo de "ler a mensagem antes de responder"
+                const prePresenceDelay = randomDelay(
+                    Math.floor(safeMin * 0.35),  // ~35% do min (ex: 5.25s a 15s)
+                    Math.floor(safeMin * 0.60)   // ~60% do min
+                );
+                await delay(prePresenceDelay);
 
-            // 2. Sinaliza presença (typing ou recording)
-            const presenceType = (type === 'audio' && ptt) ? 'recording' : 'composing';
-            await sock.sendPresenceUpdate(presenceType, jid);
+                // 2. Sinaliza presença (typing ou recording)
+                const presenceType = (type === 'audio' && ptt) ? 'recording' : 'composing';
+                await sock.sendPresenceUpdate(presenceType, jid);
 
-            // 3. Duração da presença (productionTime) — escala pelo conteúdo
-            let productionTime;
+                // 3. Duração da presença (productionTime) — escala pelo conteúdo
+                let productionTime;
 
-            if (timingConfig?.override_typing_time) {
-                // IA/Sentinel comanda o tempo exato — respeitar sempre
-                productionTime = timingConfig.override_typing_time;
+                if (timingConfig?.override_typing_time) {
+                    // IA/Sentinel comanda o tempo exato — respeitar sempre
+                    productionTime = timingConfig.override_typing_time;
 
-            } else if (type === 'text' && content) {
-                // Escala pelo tamanho real do texto + fator humano de 50ms/char
-                const charTime = content.length * 50;
-                if (content.length <= 80) {
-                    // Mensagem curta: 4s–15s (rápido, mas nunca instantâneo)
-                    productionTime = randomDelay(4000, Math.min(charTime + 4000, 15000));
-                } else if (content.length <= 200) {
-                    // Mensagem média: 15s–30s
-                    productionTime = randomDelay(15000, Math.min(charTime + 8000, 30000));
+                } else if (type === 'text' && content) {
+                    // Escala pelo tamanho real do texto + fator humano de 50ms/char
+                    const charTime = content.length * 50;
+                    if (content.length <= 80) {
+                        productionTime = randomDelay(4000, Math.min(charTime + 4000, 15000));
+                    } else if (content.length <= 200) {
+                        productionTime = randomDelay(15000, Math.min(charTime + 8000, 30000));
+                    } else {
+                        productionTime = randomDelay(30000, safeMax);
+                    }
+
+                } else if (type === 'audio' || ptt) {
+                    productionTime = randomDelay(15000, 40000);
+
+                } else if (type === 'sticker') {
+                    productionTime = randomDelay(3000, 7000);
+
+                } else if (type === 'card') {
+                    productionTime = randomDelay(5000, 12000);
+
+                } else if (driveFileId) {
+                    productionTime = randomDelay(8000, 20000);
+
                 } else {
-                    // Mensagem longa ou múltiplos parágrafos: 30s–45s
-                    productionTime = randomDelay(30000, safeMax);
+                    productionTime = randomDelay(safeMin, safeMax);
                 }
 
-            } else if (type === 'audio' || ptt) {
-                // Áudio/PTT: simula gravação (15s–40s — reflete duração típica de nota de voz)
-                productionTime = randomDelay(15000, 40000);
-
-            } else if (type === 'sticker') {
-                // Sticker: semi-instantâneo mas com micro-pausa anti-bot
-                productionTime = randomDelay(3000, 7000);
-
-            } else if (type === 'card') {
-                // Card/Rich Link: breve composição
-                productionTime = randomDelay(5000, 12000);
-
-            } else if (driveFileId) {
-                // Arquivo do Drive: simula "preparação para envio"
-                productionTime = randomDelay(8000, 20000);
-
-            } else {
-                // Fallback para outros tipos (image/video/document sem timing config)
-                productionTime = randomDelay(safeMin, safeMax);
+                await delay(productionTime);
+                await sock.sendPresenceUpdate('paused', jid);
             }
-
-            await delay(productionTime);
-            await sock.sendPresenceUpdate('paused', jid);
 
             let sentMsg;
             const toMediaSource = (src) => (typeof src === 'string' ? { url: src } : src);
@@ -393,17 +398,17 @@ export const sendMessage = async ({
                     if (cleanOptions.length < 2) throw new Error("Enquete precisa de pelo menos 2 opções válidas.");
                     sentMsg = await sock.sendMessage(jid, {
                         poll: { name: poll.name.trim(), values: cleanOptions, selectableCount: Number(poll.selectableOptionsCount) || 1 }
-                    });
+                    }, sendOpts);
                     break;
 
                 case 'location':
                     if (!location) throw new Error("Dados de localização inválidos");
-                    sentMsg = await sock.sendMessage(jid, { location: { degreesLatitude: location.latitude, degreesLongitude: location.longitude } });
+                    sentMsg = await sock.sendMessage(jid, { location: { degreesLatitude: location.latitude, degreesLongitude: location.longitude } }, sendOpts);
                     break;
 
                 case 'contact':
                     if (!contact || !contact.vcard) throw new Error("Dados de contato inválidos");
-                    sentMsg = await sock.sendMessage(jid, { contacts: { displayName: contact.displayName, contacts: [{ vcard: contact.vcard }] } });
+                    sentMsg = await sock.sendMessage(jid, { contacts: { displayName: contact.displayName, contacts: [{ vcard: contact.vcard }] } }, sendOpts);
                     break;
 
                 case 'product':
@@ -421,7 +426,7 @@ export const sendMessage = async ({
                             productImageCount: 1 
                         },
                         businessOwnerJid: sock.user.id 
-                    });
+                    }, sendOpts);
                     break;
 
                 case 'card':
@@ -445,7 +450,7 @@ export const sendMessage = async ({
                                 showAdAttribution: true 
                             }
                         }
-                    });
+                    }, sendOpts);
                     break;
 
                 case 'pix':
@@ -481,8 +486,8 @@ export const sendMessage = async ({
                         }
                     };
                     
-                    const message = generateWAMessageFromContent(jid, pixPayload, { userJid: sock.user.id });
-                    await sock.relayMessage(jid, message.message, { messageId: message.key.id });
+                    const message = generateWAMessageFromContent(jid, pixPayload, { userJid: sock.user.id, messageId: preMessageId });
+                    await sock.relayMessage(jid, message.message, { messageId: preMessageId });
                     sentMsg = message;
                     break;
 

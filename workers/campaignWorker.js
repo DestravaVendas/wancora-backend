@@ -6,7 +6,7 @@ import { sendMessage } from '../services/baileys/sender.js';
 import { getSessionId } from '../controllers/whatsappController.js';
 import { updateCampaignStats } from '../services/crm/sync.js';
 import { aiStateStore } from '../services/ai/aiStateStore.js';
-import { delay } from '@whiskeysockets/baileys';
+import { delay } from 'baileys';
 import spintax from 'spintax';
 
 // Conexão Redis para o Worker (suporte rediss:// TLS)

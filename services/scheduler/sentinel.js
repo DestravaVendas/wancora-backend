@@ -220,9 +220,15 @@ export const internalProcessAI = async (messageData) => {
     try {
         // O [TIME GUARDIAN] foi movido mais para baixo após sabermos qual agente deu match.
 
-        // Tratamento de Mídias (Visão IA)
+        // Tratamento de Mídias (Visão IA) — preserva texto consolidado se o lote tiver texto + mídia
         if (['image', 'video', 'document', 'sticker'].includes(message_type)) {
-            content = "[Mídia recebida. A IA não consegue visualizar este arquivo de mídia. Diga ao usuário de forma amigável e simpática que não consegue ver o que ele enviou, e peça para descrever em áudio ou texto]";
+            const mediaNotice = "[Mídia recebida. A IA não consegue visualizar este arquivo de mídia. Diga ao usuário de forma amigável e simpática que não consegue ver o que ele enviou, e peça para descrever em áudio ou texto]";
+            const cleanText = String(content || '').trim();
+            if (!cleanText || cleanText === '[Imagem enviada pelo cliente]' || /^\[Arquivo \(.+\) enviado pelo cliente\]$/.test(cleanText)) {
+                content = mediaNotice;
+            } else {
+                content = `${cleanText}\n${mediaNotice}`;
+            }
         }
 
         // 🛡️ [ESTABILIDADE] Bloqueio de mensagens vazias ou não descriptografadas
@@ -687,23 +693,28 @@ export const internalProcessAI = async (messageData) => {
                 await delay(initialDelay);
 
                 // PASSO 3: Quebra Inteligente de Mensagem
+                // Respeita [SPLIT] explícito da IA sem colar balões curtos de volta
+                const hasExplicitSplit = /\[SPLIT\]/i.test(finalReply);
                 let rawChunks = finalReply.split(/\[SPLIT\]/i).map(c => c.trim()).filter(c => c.length > 0);
 
-                if (rawChunks.length === 1 && finalReply.length > 300) {
-                    rawChunks = finalReply.split(/\n\n+/).map(c => c.trim()).filter(c => c.length > 0);
-                }
-
                 let chunks = [];
-                let tempStr = "";
-                for (const c of rawChunks) {
-                    if (tempStr.length + c.length < 150) {
-                        tempStr += (tempStr.length > 0 ? "\n" : "") + c;
-                    } else {
-                        if (tempStr) chunks.push(tempStr);
-                        tempStr = c;
+                if (hasExplicitSplit) {
+                    chunks = rawChunks;
+                } else {
+                    if (rawChunks.length === 1 && finalReply.length > 300) {
+                        rawChunks = finalReply.split(/\n\n+/).map(c => c.trim()).filter(c => c.length > 0);
                     }
+                    let tempStr = "";
+                    for (const c of rawChunks) {
+                        if (tempStr.length + c.length < 150) {
+                            tempStr += (tempStr.length > 0 ? "\n" : "") + c;
+                        } else {
+                            if (tempStr) chunks.push(tempStr);
+                            tempStr = c;
+                        }
+                    }
+                    if (tempStr) chunks.push(tempStr);
                 }
-                if (tempStr) chunks.push(tempStr);
 
                 if (chunks.length === 0) chunks = [finalReply];
 
@@ -769,10 +780,14 @@ export const internalProcessAI = async (messageData) => {
                     });
                 }
 
-                // ✅ [RASTREABILIDADE PASSIVA] Marca como processado para o Recovery Watchdog
+                // ✅ [RASTREABILIDADE PASSIVA] Marca TODAS as mensagens da rajada como processadas (evita duplicidade no Recovery Watchdog)
+                const processedIds = Array.isArray(messageData.batchedIds) && messageData.batchedIds.length > 0
+                    ? Array.from(new Set([...messageData.batchedIds, id].filter(Boolean)))
+                    : [id];
+
                 supabase.from('messages')
                     .update({ ai_processed: true, ai_error: null })
-                    .eq('whatsapp_id', id)
+                    .in('whatsapp_id', processedIds)
                     .eq('company_id', company_id)
                     .then(() => {})
                     .catch(() => {});

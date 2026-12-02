@@ -1,6 +1,7 @@
 
 import { sessions } from './connection.js';
 import { normalizeJid, upsertContact, upsertMessage } from '../crm/sync.js';
+import { assertSafeExternalUrl } from '../../utils/urlGuard.js';
 import axios from 'axios';
 
 // --- COMUNIDADES & GRUPOS ---
@@ -106,7 +107,8 @@ export const updateGroupPicture = async (sessionId, groupId, imageUrl) => {
     const jid = normalizeJid(groupId);
 
     try {
-        const response = await axios.get(imageUrl, { responseType: 'arraybuffer' });
+        assertSafeExternalUrl(imageUrl);
+        const response = await axios.get(imageUrl, { responseType: 'arraybuffer', timeout: 10000 });
         const buffer = Buffer.from(response.data);
 
         await session.sock.updateProfilePicture(jid, buffer);

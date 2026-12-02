@@ -20,8 +20,8 @@ export const fetchCatalog = async (sessionId, companyId) => {
     }
 
     try {
-        // Busca produtos da própria conta
-        const result = await session.sock.getProducts(myJid);
+        // Busca produtos da própria conta (Baileys v7: getCatalog({ jid }))
+        const result = await session.sock.getCatalog({ jid: myJid });
         
         if (result && result.products) {
             const products = result.products;
@@ -30,16 +30,18 @@ export const fetchCatalog = async (sessionId, companyId) => {
             for (const p of products) {
                 const productData = {
                     company_id: companyId,
-                    product_id: p.productId,
-                    name: p.title,
+                    product_id: p.id || p.productId,
+                    name: p.name || p.title,
                     description: p.description,
-                    price: p.priceAmount1000 ? (p.priceAmount1000 / 1000) : 0,
-                    currency: p.currencyCode,
-                    image_url: p.mediaUrl, // Cuidado: URLs do WA expiram. Ideal seria baixar.
-                    is_hidden: p.isHidden
+                    price: p.price ?? (p.priceAmount1000 ? (p.priceAmount1000 / 1000) : 0),
+                    currency: p.currency || p.currencyCode,
+                    image_url: p.imageUrls?.original || p.imageUrls?.requested || p.mediaUrl || null,
+                    is_hidden: Boolean(p.isHidden)
                 };
 
-                await supabase.from('products').upsert(productData, { onConflict: 'company_id, product_id' });
+                if (productData.product_id) {
+                    await supabase.from('products').upsert(productData, { onConflict: 'company_id, product_id' });
+                }
             }
             
             return { count: products.length, products };

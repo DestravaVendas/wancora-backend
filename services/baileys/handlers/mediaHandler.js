@@ -1,7 +1,7 @@
 
-import { downloadMediaMessage } from '@whiskeysockets/baileys';
+import { downloadMediaMessage } from 'baileys';
 import { createClient } from '@supabase/supabase-js';
-import { unwrapMessage } from '../../../utils/wppParsers.js';
+import { unwrapMessage, getContentType } from '../../../utils/wppParsers.js';
 import mime from 'mime-types';
 import pino from 'pino';
 import sharp from 'sharp'; 
@@ -11,7 +11,7 @@ import axios from 'axios';
 const supabase = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_KEY);
 const logger = pino({ level: 'silent' });
 
-export const handleMediaUpload = async (rawMsg, companyId) => {
+export const handleMediaUpload = async (rawMsg, companyId, sock = null) => {
     try {
         // 1. Sanitização: Desenrola a mensagem para acessar o conteúdo real (ViewOnce, Ephemeral, etc)
         const msg = unwrapMessage(rawMsg);
@@ -28,19 +28,24 @@ export const handleMediaUpload = async (rawMsg, companyId) => {
             }
         };
 
-        // [ZERO BUFFER] Puxa a mídia como Stream de descriptografia direto do motor Baileys
+        // [ZERO BUFFER] Puxa a mídia como Stream de descriptografia direto do motor Baileys v7
+        // Passa reuploadRequest apenas quando sock disponível (evita TypeError em 404/410)
+        const ctx = sock?.updateMediaMessage
+            ? { logger, reuploadRequest: sock.updateMediaMessage }
+            : undefined;
+
         let mediaStream = await downloadMediaMessage(
             msg,
             'stream',
             downloadOptions,
-            { logger, reuploadRequest: msg.updateMediaMessage }
+            ctx
         );
 
         if (!mediaStream) return null;
 
-        // --- Detecção de Tipo ---
+        // --- Detecção de Tipo (ignora messageContextInfo / senderKeyDistributionMessage da v7) ---
         let mimeType = 'application/octet-stream';
-        const messageType = Object.keys(msg.message)[0];
+        const messageType = getContentType(msg.message);
 
         if (messageType === 'imageMessage') mimeType = msg.message.imageMessage?.mimetype || 'image/jpeg';
         else if (messageType === 'audioMessage') mimeType = msg.message.audioMessage?.mimetype || 'audio/mp4';

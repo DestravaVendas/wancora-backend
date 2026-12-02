@@ -112,6 +112,7 @@ const processReminders = async () => {
             console.log(`📅 [Agenda Worker] Processando ${newBookings.length} confirmações pendentes.`);
             
             for (const app of newBookings) {
+                if (redis && lockAcquired) await redis.expire(LOCK_KEY, LOCK_TTL).catch(() => {});
                 // A. Resolver Configuração (Prioridade: Custom > Regra de Disponibilidade)
                 let config = app.custom_notification_config;
                 let ruleData = app.availability_rules; // Pega dados da regra (Link/Local/Timezone)
@@ -236,6 +237,7 @@ const processReminders = async () => {
 
         if (reminders && reminders.length > 0) {
             for (const app of reminders) {
+                if (redis && lockAcquired) await redis.expire(LOCK_KEY, LOCK_TTL).catch(() => {});
                 let config = app.custom_notification_config;
                 let ruleData = app.availability_rules;
 

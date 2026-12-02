@@ -234,12 +234,13 @@ if (redisConnection && shouldRunWorker) {
                     ...lastMsg,
                     content: combinedContent,
                     transcription: lastTranscript || lastMsg.transcription || null,
-                    batchedCount: finalMessages.length
+                    batchedCount: finalMessages.length,
+                    batchedIds: finalMessages.map(m => m.whatsapp_id).filter(Boolean)
                 };
 
                 await aiQueue.add('process_ai', consolidatedData, {
-                    attempts: 2,
-                    backoff: { type: 'exponential', delay: 10000 },
+                    attempts: 5,
+                    backoff: { type: 'exponential', delay: 15000 },
                     removeOnComplete: true,
                     removeOnFail: { count: 200 },
                     jobId: `ai:${company_id}:${contactKey}:${Date.now()}`
@@ -311,7 +312,12 @@ const processDebounceInMemory = (messageData) => {
         if (!combinedContent) return;
 
         const lastMsg = finalMessages[finalMessages.length - 1];
-        const consolidatedData = { ...lastMsg, content: combinedContent, batchedCount: finalMessages.length };
+        const consolidatedData = {
+            ...lastMsg,
+            content: combinedContent,
+            batchedCount: finalMessages.length,
+            batchedIds: finalMessages.map(m => m.whatsapp_id).filter(Boolean)
+        };
 
         try {
             await internalProcessAI(consolidatedData);

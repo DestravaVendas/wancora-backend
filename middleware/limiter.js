@@ -55,19 +55,16 @@ const calculatePenalty = async (key) => {
     const strikes = await redisClient.incr(strikesKey);
     if (strikes === 1) await redisClient.expire(strikesKey, 60 * 60 * 6);
 
-    // ESCALADA DE PENA
+    // ESCALADA DE PENA (segura para escritórios em NAT — teto de 5 minutos)
     let penalty = BASE_BLOCK_DURATION; // Padrão: 60s
     let message = "Aviso: Limite excedido.";
 
     if (strikes === 2) {
-        penalty = 60 * 10; // 10 minutos
-        message = "Reincidência detectada. Bloqueio de 10 minutos.";
-    } else if (strikes === 3) {
-        penalty = 60 * 60; // 1 hora
-        message = "Comportamento abusivo. Bloqueio de 1 hora.";
-    } else if (strikes >= 4) {
-        penalty = 60 * 60 * 24; // 24 horas (Jail)
-        message = "IP Banido por 24 horas por ataques repetidos.";
+        penalty = 60 * 2; // 2 minutos
+        message = "Reincidência detectada. Bloqueio temporário de 2 minutos.";
+    } else if (strikes >= 3) {
+        penalty = 60 * 5; // Teto seguro: 5 minutos (evita banir escritório inteiro por 24h)
+        message = "Muitas requisições repetidas. Bloqueio temporário de 5 minutos.";
     }
 
     // Aplica o bloqueio manualmente no Redis
@@ -89,19 +86,24 @@ export const apiLimiter = async (req, res, next) => {
         await rateLimiter.consume(key);
         next();
     } catch (rejRes) {
-        // --- BLOQUEIO ACIONADO ---
-        
-        let retrySecs = Math.round(rejRes.msBeforeNext / 1000) || 60;
-        let warningMsg = "Muitas requisições. Acalme-se! 🤠";
+        // Se for erro inesperado de infraestrutura (não RateLimiterRes), fail-open para não derrubar API
+        if (rejRes instanceof Error) {
+            console.error("⚠️ [LIMITER] Erro interno no rate limiter:", rejRes.message);
+            return next();
+        }
 
-        // Se estivermos usando Redis, aplicamos a lógica de punição progressiva
-        if (redisClient && !rejRes.isFirstInDuration) {
-             // Se já estava bloqueado e tentou de novo, ou se estourou agora
+        // --- BLOQUEIO ACIONADO ---
+        let retrySecs = Math.max(1, Math.round((rejRes?.msBeforeNext || 60000) / 1000));
+        let warningMsg = "Muitas requisições. Aguarde alguns segundos.";
+
+        // Só incrementa strike se acabou de estourar o limite (remainingPoints === 0 e consumedPoints === MAX + 1)
+        // Evita escalar strikes por retentativas automáticas enquanto o IP já está bloqueado
+        if (redisClient && rejRes?.consumedPoints === MAX_REQUESTS_PER_MINUTE + 1) {
              try {
                 const { penalty, message } = await calculatePenalty(key);
                 retrySecs = penalty;
                 warningMsg = message;
-                console.warn(`🛡️ [DDoS BLOCK] Alvo: ${key} | Tempo: ${penalty}s | Motivo: ${message}`);
+                console.warn(`🛡️ [RATE LIMIT] Alvo: ${key} | Tempo: ${penalty}s | Motivo: ${message}`);
              } catch (err) {
                  console.error("Erro ao calcular penalidade:", err);
              }

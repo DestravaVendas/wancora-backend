@@ -1,4 +1,5 @@
 import { Queue, Worker } from 'bullmq';
+import { BufferJSON } from 'baileys';
 import getRedisClient from '../redisClient.js';
 import { handleMessage } from './handlers/messageHandler.js';
 import { sessions } from './connection.js';
@@ -69,8 +70,9 @@ export const enqueueMessage = async (msg, sock, companyId, sessionId, isRealtime
         return;
     }
 
+    // Serializa WAMessage com BufferJSON.replacer para preservar Uint8Array/Buffer (mediaKey, fileSha256)
     const payload = {
-        msg,
+        msgJson: JSON.stringify(msg, BufferJSON.replacer),
         companyId,
         sessionId,
         isRealtime
@@ -99,7 +101,9 @@ const shouldRunWorker = serverRole === 'monolith' || serverRole === 'worker';
 
 if (redisConnection && shouldRunWorker) {
     messageWorker = new Worker('message_processing_queue', async (job) => {
-        const { msg, companyId, sessionId, isRealtime } = job.data;
+        const { msgJson, msg: legacyMsg, companyId, sessionId, isRealtime } = job.data;
+        const msg = msgJson ? JSON.parse(msgJson, BufferJSON.reviver) : legacyMsg;
+        if (!msg) return;
         
         const session = sessions.get(sessionId);
         if (!session || !session.sock) {

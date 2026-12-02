@@ -125,7 +125,7 @@ const processMirrorJob = async ({
     // 3. Upload de Mídia para Storage (Visualização no Frontend)
     let mediaUrl = baseMessageData.media_url || null;
     if (isMedia && !mediaUrl) {
-        mediaUrl = await mediaPipeline.processMedia(msgId, unwrapped, type, companyId, isRealtime, downloadMedia);
+        mediaUrl = await mediaPipeline.processMedia(msgId, unwrapped, type, companyId, isRealtime, downloadMedia, sock);
     }
 
     // Aproveita transcrição já gerada no Redis pela Pista 1 (se existir)

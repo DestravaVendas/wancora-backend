@@ -21,7 +21,7 @@ const getAIClient = async (companyId) => {
 };
 
 /**
- * Transcreve um buffer de áudio usando Gemini 2.5 Flash com retry para 503/429
+ * Transcreve um buffer de áudio usando gemini-3.5-transcribe com fallback para gemini-3.5-flash-lite
  */
 export const transcribeAudio = async (audioBuffer, mimeType, companyId) => {
     const ai = await getAIClient(companyId);
@@ -32,12 +32,12 @@ export const transcribeAudio = async (audioBuffer, mimeType, companyId) => {
 
     const base64Audio = audioBuffer.toString("base64");
     const safeMime = mimeType || 'audio/ogg';
-    const maxAttempts = 2;
+    const models = ["gemini-3.5-transcribe", "gemini-3.5-flash-lite"];
 
-    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    for (let attempt = 0; attempt < models.length; attempt++) {
         try {
             const response = await ai.models.generateContent({
-                model: attempt === 0 ? "gemini-3.5-transcribe" : "gemini-3.5-flash-lite",
+                model: models[attempt],
                 contents: [
                     { text: "Transcreva este áudio exatamente como foi dito. Se for apenas ruído ou silêncio, retorne [Inaudível]. Apenas o texto, sem formatação." },
                     {
@@ -53,8 +53,9 @@ export const transcribeAudio = async (audioBuffer, mimeType, companyId) => {
         } catch (error) {
             const msg = error?.message || '';
             const isTransient = msg.includes('503') || msg.includes('429') || error?.status === 503 || error?.status === 429;
-            if (isTransient && attempt < maxAttempts - 1) {
-                await new Promise(r => setTimeout(r, 2500));
+            if (attempt < models.length - 1) {
+                console.warn(`⚠️ [TRANSCRIBER] Falha em ${models[attempt]} (${msg}). Tentando fallback ${models[attempt + 1]}...`);
+                if (isTransient) await new Promise(r => setTimeout(r, 2000));
                 continue;
             }
             console.error("❌ [TRANSCRIBER] Falha na transcrição:", msg);

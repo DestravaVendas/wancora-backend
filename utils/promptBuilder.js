@@ -148,8 +148,7 @@ const WHATSAPP_FORMATTING_RULES = `
 - Itálico: _texto_
 - Tachado: ~texto~
 - Listas: Use hífens (-) ou emojis (👉).
-- Use \\n\\n obrigatoriamente para pular linhas e criar respiro visual.
-- Use [SPLIT] para dividir a resposta em mensagens diferentes.
+- Use [SPLIT] para dividir a resposta em balões separados (NÃO use \\n\\n para simular múltiplos balões).
 `;
 
 /**

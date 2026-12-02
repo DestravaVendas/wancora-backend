@@ -7,13 +7,6 @@ const supabase = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_KEY
 });
 
 export const requireAuth = async (req, res, next) => {
-    // 🔓 WHITELIST: Rotas que NÃO precisam de autenticação
-    // O Callback do Google é público e vem do navegador do usuário sem headers customizados
-    if (req.path.includes('/google/callback') || req.originalUrl.includes('/google/callback')) {
-        console.log("🔓 [AUTH] Permitindo acesso público ao Callback Google.");
-        return next();
-    }
-
     try {
         const authHeader = req.headers.authorization;
         if (!authHeader) {
@@ -50,7 +43,7 @@ export const requireAuth = async (req, res, next) => {
         req.user.role = profile.role;
 
         // Se o cliente forneceu companyId, este DEVE ser idêntico ao do perfil associado
-        const clientCompanyId = req.body.companyId || req.query.companyId || req.headers['x-company-id'];
+        const clientCompanyId = req.body?.companyId || req.query?.companyId || req.headers['x-company-id'];
         if (clientCompanyId && clientCompanyId !== profile.company_id) {
             console.warn(`🚨 [SECURITY] Tentativa de acesso cruzado! User: ${user.id} -> Tentou acessar: ${clientCompanyId} | Empresa Real: ${profile.company_id}`);
             return res.status(403).json({ error: "Acesso negado a esta organização." });

@@ -1,14 +1,17 @@
 
 import ffmpeg from 'fluent-ffmpeg';
 import axios from 'axios';
+import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import os from 'os';
 import { promisify } from 'util';
+import { assertSafeExternalUrl } from './urlGuard.js';
 
 const writeFile = promisify(fs.writeFile);
 const readFile = promisify(fs.readFile);
 const unlink = promisify(fs.unlink);
+const MAX_AUDIO_BYTES = 25 * 1024 * 1024; // 25MB anti-OOM
 
 /**
  * Converte áudio para OGG/Opus, gera Waveform e extrai Duração.
@@ -16,16 +19,20 @@ const unlink = promisify(fs.unlink);
  * @returns {Promise<{ buffer: Buffer, waveform: number[], duration: number }>}
  */
 export const convertAudioToOpus = async (url) => {
-    const tempId = Math.random().toString(36).substring(7);
+    assertSafeExternalUrl(url);
+    const tempId = crypto.randomUUID();
     const inputPath = path.join(os.tmpdir(), `input_${tempId}`);
     const outputPath = path.join(os.tmpdir(), `output_${tempId}.ogg`);
 
     try {
-        // 1. Download
+        // 1. Download (com proteção anti-SSRF, timeout e limite de tamanho)
         const response = await axios({
             method: 'GET',
             url: url,
-            responseType: 'arraybuffer'
+            responseType: 'arraybuffer',
+            timeout: 20000,
+            maxContentLength: MAX_AUDIO_BYTES,
+            maxBodyLength: MAX_AUDIO_BYTES
         });
 
         await writeFile(inputPath, response.data);

@@ -126,7 +126,9 @@ app.use(cors({
         if (allowedOrigins.includes(normalizedOrigin)) {
             return callback(null, true);
         }
-        return callback(new Error('Bloqueado por política de CORS: Origem não permitida.'));
+        const corsErr = new Error('Bloqueado por política de CORS: Origem não permitida.');
+        corsErr.statusCode = 403;
+        return callback(corsErr);
     },
     credentials: true
 }));

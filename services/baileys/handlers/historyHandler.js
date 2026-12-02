@@ -1,14 +1,9 @@
 
 import { upsertContactsBulk, updateSyncStatus, normalizeJid, upsertContact } from '../../crm/sync.js'; 
-import { handleMessage } from './messageHandler.js';
 import { unwrapMessage } from '../../../utils/wppParsers.js';
 import { createClient } from '@supabase/supabase-js';
 
 const supabase = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_KEY);
-
-// [AJUSTE] Reduzido para 10 para permitir download seguro de mídia
-const HISTORY_MSG_LIMIT = 10; 
-const HISTORY_MONTHS_LIMIT = 8;
 const processedHistoryChunks = new Set();
 
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
@@ -303,7 +298,10 @@ export const handleHistorySync = async ({ contacts, messages, isLatest, progress
                 contactData.name = data.name;
             } else if (data.name) {
                 contactData.push_name = data.name;
-                contactData.name = data.name; // Prioriza push_name para não deixar nulo
+                // Só preenche name com push_name se for contato novo (não sobrescreve nome editado no CRM)
+                if (currentIgnoredMap.get(jid) === undefined) {
+                    contactData.name = data.name;
+                }
             }
 
             if (data.imgUrl) {

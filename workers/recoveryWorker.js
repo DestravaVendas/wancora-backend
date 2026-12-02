@@ -68,7 +68,11 @@ const requeueMessage = async (msg) => {
                     .not('phone', 'is', null)
                     .maybeSingle();
                 if (contact?.phone) {
-                    resolvedJid = `${contact.phone.replace(/\D/g, '')}@s.whatsapp.net`;
+                    const cleanPhone = contact.phone.replace(/\D/g, '');
+                    const lidDigits = resolvedJid.split('@')[0].replace(/\D/g, '');
+                    if (cleanPhone.length >= 8 && cleanPhone.length <= 15 && cleanPhone !== lidDigits) {
+                        resolvedJid = `${cleanPhone}@s.whatsapp.net`;
+                    }
                 }
             }
         }
@@ -194,8 +198,15 @@ const runRecoveryCheck = async () => {
             if (filteredPending.length > 0) {
                 console.log(`🔄 [WATCHDOG] ${filteredPending.length} de ${pendingMessages.length} mensagem(ns) pendente(s) válidas detectadas. Re-enfileirando...`);
                 for (const msg of filteredPending) {
-                    const pauseState = await aiStateStore.isAIPaused(msg.company_id, msg.remote_jid);
+                    const [pauseState, companyAICfg] = await Promise.all([
+                        aiStateStore.isAIPaused(msg.company_id, msg.remote_jid),
+                        aiStateStore.getCompanyAIConfig(msg.company_id)
+                    ]);
                     if (pauseState.paused) continue;
+                    if ((companyAICfg?.aiConfig?.listening_mode || 'open') === 'whitelist_only') {
+                        const authPass = await aiStateStore.getLeadAuthorization(msg.company_id, msg.remote_jid);
+                        if (!authPass?.authorized) continue;
+                    }
                     await requeueMessage(msg);
                 }
             }
@@ -224,8 +235,15 @@ const runRecoveryCheck = async () => {
             if (filteredFailed.length > 0) {
                 console.log(`🚨 [WATCHDOG] ${filteredFailed.length} de ${failedMessages.length} mensagem(ns) com falha de atendimento detectadas (>15min).`);
                 for (const msg of filteredFailed) {
-                    const pauseState = await aiStateStore.isAIPaused(msg.company_id, msg.remote_jid);
+                    const [pauseState, companyAICfg] = await Promise.all([
+                        aiStateStore.isAIPaused(msg.company_id, msg.remote_jid),
+                        aiStateStore.getCompanyAIConfig(msg.company_id)
+                    ]);
                     if (pauseState.paused) continue;
+                    if ((companyAICfg?.aiConfig?.listening_mode || 'open') === 'whitelist_only') {
+                        const authPass = await aiStateStore.getLeadAuthorization(msg.company_id, msg.remote_jid);
+                        if (!authPass?.authorized) continue;
+                    }
                     await markAsFailure(msg);
                 }
             }

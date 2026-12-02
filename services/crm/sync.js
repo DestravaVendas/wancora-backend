@@ -90,8 +90,14 @@ export const upsertContactsBulk = async (contactsArray) => {
         .filter(c => c.jid && c.company_id)
         .map(c => {
             const cleanJid = normalizeJid(c.jid);
-            const purePhone = cleanJid.split('@')[0].replace(/\D/g, '');
-            return { ...c, jid: cleanJid, phone: purePhone };
+            // 🛡️ Só extrai phone de JIDs reais (@s.whatsapp.net) — nunca de @lid ou @g.us
+            const purePhone = cleanJid.includes('@s.whatsapp.net')
+                ? cleanJid.split('@')[0].replace(/\D/g, '')
+                : null;
+            const entry = { ...c, jid: cleanJid };
+            if (purePhone) entry.phone = purePhone;
+            else delete entry.phone;
+            return entry;
         });
 
     if (validContacts.length === 0) return;

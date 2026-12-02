@@ -86,12 +86,22 @@ const LoggerInstance = {
         // globalThis garante escopo único mesmo com múltiplos módulos ESM no mesmo runtime
         const LOGGING_LOCK = Symbol.for('wancora.logger.isLogging');
 
+        const safeArgToString = (a) => {
+            if (a === null) return 'null';
+            if (a === undefined) return 'undefined';
+            if (typeof a === 'object') {
+                if (typeof a.message === 'string') return a.message;
+                try { return JSON.stringify(safeSanitize(a)); } catch { return '[Unserializable Object]'; }
+            }
+            return String(a);
+        };
+
         console.error = (...args) => {
             // Mutex de recursão: se já estamos dentro do Logger, não entrar de novo
             if (globalThis[LOGGING_LOCK]) return originalConsoleError.apply(console, args);
 
             originalConsoleError.apply(console, args);
-            const msg = args.map(a => (typeof a === 'object' ? (a.message || JSON.stringify(a)) : String(a))).join(' ');
+            const msg = args.map(safeArgToString).join(' ');
 
             // Blocklist secundária: erros que NÃO devem gerar log no Supabase
             // (para evitar loop caso o próprio Supabase gere um console.error)

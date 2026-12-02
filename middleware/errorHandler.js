@@ -3,14 +3,17 @@ import { Logger } from '../utils/logger.js';
 
 const SENSITIVE_KEYS = new Set(['password', 'token', 'access_token', 'refresh_token', 'apiKey', 'api_key', 'secret', 'authorization']);
 
-const sanitizeBody = (body) => {
-    if (!body || typeof body !== 'object') return undefined;
+const sanitizeObject = (obj, depth = 0) => {
+    if (!obj || typeof obj !== 'object' || depth > 4) return undefined;
+    if (Array.isArray(obj)) return obj.slice(0, 20).map(item => (typeof item === 'object' ? sanitizeObject(item, depth + 1) : item));
     const safe = {};
-    for (const [k, v] of Object.entries(body)) {
-        if (SENSITIVE_KEYS.has(k)) {
+    for (const [k, v] of Object.entries(obj)) {
+        if (SENSITIVE_KEYS.has(k.toLowerCase())) {
             safe[k] = '[REDACTED]';
         } else if (typeof v === 'string' && v.length > 500) {
             safe[k] = v.slice(0, 500) + '...[TRUNCATED]';
+        } else if (v && typeof v === 'object') {
+            safe[k] = sanitizeObject(v, depth + 1);
         } else {
             safe[k] = v;
         }
@@ -31,8 +34,8 @@ export const errorHandler = (err, req, res, next) => {
             stack: err.stack,
             path: req.path,
             method: req.method,
-            body: sanitizeBody(req.body),
-            query: req.query,
+            body: sanitizeObject(req.body),
+            query: sanitizeObject(req.query),
             ip: req.ip,
             user_id: req.user?.id
         },

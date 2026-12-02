@@ -1,4 +1,4 @@
-import { BufferJSON, initAuthCreds } from '@whiskeysockets/baileys';
+import { BufferJSON, initAuthCreds, proto } from 'baileys';
 import { createClient } from '@supabase/supabase-js';
 
 // Cliente Supabase Service Role
@@ -6,24 +6,52 @@ const supabase = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_KEY
     auth: { persistSession: false }
 });
 
-// 🛡️ REVISÃO DE SERIALIZAÇÃO
-const fixBuffer = (data) => {
-    if (!data) return null;
+// Valida payload antes de persistir em JSONB (compatível com Baileys v7: string, array e object)
+const isValidPayload = (payload) => {
+    if (payload === null || payload === undefined) return false;
+    if (typeof payload === 'string') return payload.length > 0;
+    if (Array.isArray(payload)) return true; // device-list pode ser []
+    if (typeof payload === 'object') return Object.keys(payload).length > 0;
+    return true;
+};
+
+// 🛡️ REVISÃO DE SERIALIZAÇÃO (Baileys v7: lid-mapping=string, device-list=string[], app-state-sync-key=proto)
+const fixBuffer = (data, type = null) => {
+    if (data === null || data === undefined) return null;
     try {
-        // Se já for Buffer, retorna direto (Otimização)
+        // Primitivos e arrays simples (ex: lid-mapping, device-list)
+        if (typeof data === 'string') {
+            // Se for string JSON serializada de objeto, tenta reviver; senão retorna a string pura (lid-mapping)
+            if (data.startsWith('{') || data.startsWith('[')) {
+                try {
+                    const parsed = JSON.parse(data, BufferJSON.reviver);
+                    if (type === 'app-state-sync-key' && parsed) {
+                        return proto.Message.AppStateSyncKeyData.fromObject(parsed);
+                    }
+                    return parsed;
+                } catch {
+                    return data;
+                }
+            }
+            return data;
+        }
+
         if (Buffer.isBuffer(data)) return data;
-        
-        // Se for objeto com estrutura de Buffer do JSON.stringify
+        if (Array.isArray(data)) return data;
+
         if (typeof data === 'object' && data.type === 'Buffer' && Array.isArray(data.data)) {
             return Buffer.from(data.data);
         }
 
-        // Fallback para reviver via BufferJSON (mais lento mas seguro)
-        const str = typeof data === 'string' ? data : JSON.stringify(data);
-        return JSON.parse(str, BufferJSON.reviver);
+        // Revive Buffers aninhados via BufferJSON.reviver (pre-key, session, tctoken, creds, app-state-sync-key)
+        const revived = JSON.parse(JSON.stringify(data), BufferJSON.reviver);
+        if (type === 'app-state-sync-key' && revived) {
+            return proto.Message.AppStateSyncKeyData.fromObject(revived);
+        }
+        return revived;
     } catch (e) {
-        console.warn("[AUTH] Falha ao recuperar chave (Buffer Corrupto). Regenerando...", e.message);
-        return null; 
+        console.warn(`[AUTH] Falha ao recuperar chave (${type || 'unknown'}). Regenerando...`, e.message);
+        return null;
     }
 };
 
@@ -75,12 +103,12 @@ const flushToDB = async (sessionId) => {
         for (const [cacheKey, value] of currentWrites.entries()) {
             const [type, id] = cacheKey.split('::');
             
-            if (value) {
-                // Validação de Payload: Evita salvar objetos vazios que corrompem a sessão
+            if (value !== null && value !== undefined) {
+                // Validação de Payload compatível com Baileys v7 (string, array, object)
                 const stringified = JSON.stringify(value, BufferJSON.replacer);
                 const payload = JSON.parse(stringified);
                 
-                if (payload && Object.keys(payload).length > 0) {
+                if (isValidPayload(payload)) {
                     rowsToUpsert.push({
                         session_id: sessionId,
                         data_type: type,
@@ -159,8 +187,10 @@ export const clearSessionCache = (sessionId) => {
 const CRITICAL_KEY_TYPES = new Set([
     'session',              // Estado do ratchet por contato — a mais crítica
     'pre-key',              // Chave pública para novos handshakes
-    'sender-key-record',    // Grupos: derivado da sender key de cada membro
-    'app-state-sync-key',   // Sincronização de estado do app
+    'sender-key',           // Grupos (Baileys v7 SignalDataTypeMap)
+    'app-state-sync-key',   // Sincronização de estado do app (labels/contacts)
+    'lid-mapping',          // Mapeamento LID <-> PN nativo da v7
+    'identity-key',         // Identidade criptográfica v7
 ]);
 
 /**
@@ -177,7 +207,7 @@ const flushCriticalToDB = async (sessionId, criticalWrites) => {
             .map(({ type, id, value }) => {
                 const stringified = JSON.stringify(value, BufferJSON.replacer);
                 const payload     = JSON.parse(stringified);
-                if (!payload || Object.keys(payload).length === 0) return null;
+                if (!isValidPayload(payload)) return null;
                 return {
                     session_id: sessionId,
                     data_type:  type,
@@ -259,8 +289,8 @@ export const useSupabaseAuthState = async (sessionId) => {
                                 .in('key_id', missingIds);
 
                             dbData?.forEach(row => {
-                                const val = fixBuffer(row.payload);
-                                if (val) {
+                                const val = fixBuffer(row.payload, type);
+                                if (val !== null && val !== undefined) {
                                     data[row.key_id] = val;
                                     cache.keys.set(`${type}::${row.key_id}`, val); // Alimenta a RAM para o futuro
                                 }
@@ -278,7 +308,7 @@ export const useSupabaseAuthState = async (sessionId) => {
                             const value    = data[type][id];
                             const cacheKey = `${type}::${id}`;
                             
-                            if (value) {
+                            if (value !== null && value !== undefined) {
                                 cache.keys.set(cacheKey, value);
                                 cache.writes.set(cacheKey, value);
 

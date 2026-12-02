@@ -4,6 +4,9 @@
   "version": "5.3.5",
   "type": "module",
   "main": "server.js",
+  "engines": {
+    "node": ">=20.0.0"
+  },
   "scripts": {
     "start": "node --dns-result-order=ipv4first --max-old-space-size=2048 server.js",
     "dev": "node --watch --dns-result-order=ipv4first --max-old-space-size=2048 server.js",
@@ -20,18 +23,16 @@
   "description": "Microsserviço de Automação WhatsApp e API - Versão Gaming Mode",
   "dependencies": {
     "@google/genai": "^1.48.0",
-    "@google/generative-ai": "^0.24.0",
     "@sentry/node": "^8.47.0",
     "@sentry/profiling-node": "^8.47.0",
     "@supabase/supabase-js": "^2.47.10",
-    "@whiskeysockets/baileys": "^6.7.9",
+    "baileys": "^7.0.0",
     "axios": "^1.7.9",
     "bullmq": "^5.34.0",
     "compression": "^1.7.5",
     "cors": "^2.8.5",
     "dotenv": "^16.4.7",
     "express": "^4.21.2",
-    "express-rate-limit": "^7.5.0",
     "fluent-ffmpeg": "^2.1.2",
     "googleapis": "^144.0.0",
     "helmet": "^8.0.0",

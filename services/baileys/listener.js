@@ -104,6 +104,30 @@ export const setupListeners = ({ sock, sessionId, companyId }) => {
         });
     });
 
+    // 5.1 NOVOS EVENTOS NATIVOS DO BAILEYS v7 (LID Mapping em tempo real & History Status)
+    sock.ev.on('lid-mapping.update', async (mapping) => {
+        if (!mapping?.lid || !mapping?.pn) return;
+        const lidJid = normalizeJid(mapping.lid);
+        const phoneJid = normalizeJid(mapping.pn);
+        if (!lidJid || !phoneJid || lidJid === phoneJid) return;
+        try {
+            await supabase.from('identity_map').upsert({
+                lid_jid: lidJid,
+                phone_jid: phoneJid,
+                company_id: companyId
+            }, { onConflict: 'lid_jid, company_id' });
+            console.log(`🗺️ [BAILEYS v7] lid-mapping.update persistido: ${lidJid} -> ${phoneJid}`);
+        } catch (e) {
+            console.error('❌ [BAILEYS v7] Erro ao salvar lid-mapping.update:', e.message);
+        }
+    });
+
+    sock.ev.on('messaging-history.status', async ({ status }) => {
+        if (status === 'complete') {
+            await updateSyncStatus(sessionId, 'completed', 100).catch(() => {});
+        }
+    });
+
     // 6. ETIQUETAS (LABELS) DO WHATSAPP BUSINESS
     sock.ev.on('labels.edit', async (label) => {
         console.log(`🏷️ [LISTENER] Evento de etiqueta recebido:`, label);

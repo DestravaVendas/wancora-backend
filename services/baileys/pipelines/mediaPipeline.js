@@ -1,4 +1,4 @@
-import { downloadMediaMessage } from '@whiskeysockets/baileys';
+import { downloadMediaMessage } from 'baileys';
 import { createClient } from '@supabase/supabase-js';
 import axios from 'axios';
 import pino from 'pino';
@@ -31,13 +31,16 @@ class MediaPipeline {
      * Descriptografa o áudio direto do WhatsApp em RAM, transcreve com Gemini e grava
      * imediatamente no Redis (`ai:transcript:{msgId}`) — ZERO dependência de Supabase Storage/DB!
      */
-    async transcribeAudioDirectToRedis(msgId, unwrapped, companyId) {
+    async transcribeAudioDirectToRedis(msgId, unwrapped, companyId, sock = null) {
         if (!msgId || !unwrapped) return null;
         await aiStateStore.markTranscriptPending(msgId);
 
         try {
             const audioMsg = unwrapped.message?.audioMessage || unwrapped.message?.pttMessage;
             const mimeType = (audioMsg?.mimetype || 'audio/ogg').split(';')[0].trim();
+            const ctx = sock?.updateMediaMessage
+                ? { logger: silentLogger, reuploadRequest: sock.updateMediaMessage }
+                : undefined;
 
             const audioBuffer = await withTimeout(
                 downloadMediaMessage(
@@ -53,7 +56,7 @@ class MediaPipeline {
                             timeout: 25000
                         }
                     },
-                    { logger: silentLogger }
+                    ctx
                 ),
                 30_000
             );
@@ -93,13 +96,13 @@ class MediaPipeline {
      * Processa download + upload para Supabase Storage para exibição no frontend.
      * Se for áudio e ainda não foi transcrito no Redis, dispara fallback de transcrição.
      */
-    async processMedia(msgId, unwrapped, type, companyId, isRealtime, downloadMedia) {
+    async processMedia(msgId, unwrapped, type, companyId, isRealtime, downloadMedia, sock = null) {
         let mediaUrl = null;
         
         try {
             if (isRealtime || downloadMedia) {
                 mediaUrl = await withTimeout(
-                    handleMediaUpload(unwrapped, companyId),
+                    handleMediaUpload(unwrapped, companyId, sock),
                     MEDIA_DOWNLOAD_TIMEOUT_MS
                 );
                 

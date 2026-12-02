@@ -6,7 +6,7 @@ import makeWASocket, {
     Browsers,
     isJidBroadcast,
     proto
-} from '@whiskeysockets/baileys';
+} from 'baileys';
 import { useSupabaseAuthState, clearSessionCache } from '../../auth/supabaseAuth.js';
 import { setupListeners } from './listener.js';
 import { deleteSessionData, updateInstanceStatus, normalizeJid } from '../crm/sync.js';
@@ -220,15 +220,20 @@ export const startSession = async (sessionId, companyId) => {
 
     try {
         const { state, saveCreds } = await useSupabaseAuthState(sessionId);
-        const { version } = await fetchLatestBaileysVersion();
+        let version;
+        try {
+            const latest = await fetchLatestBaileysVersion();
+            version = latest?.version;
+        } catch {
+            version = undefined; // Usa versão padrão embutida do Baileys v7
+        }
         const redis = getRedisClient();
 
-        console.log(`🔌 [CONNECTION] Iniciando sessão ${sessionId} (v${version.join('.')})`);
+        console.log(`🔌 [CONNECTION] Iniciando sessão ${sessionId} (Baileys v7 | WA v${version ? version.join('.') : 'default'})`);
 
         const sock = makeWASocket({
-            version,
+            ...(version ? { version } : {}),
             logger,
-            printQRInTerminal: false,
             auth: {
                 creds: state.creds,
                 // PERFORMANCE: Envolve as chaves em um cache de memória para reduzir I/O (§2.1)
@@ -244,14 +249,15 @@ export const startSession = async (sessionId, companyId) => {
                     if (duration > 100) {
                         console.warn(`⚠️ [PERF] Redis GET lento: ${duration}ms para chave ${key}`);
                     }
-                    return result ? parseInt(result) : 0;
+                    return result !== null && result !== undefined ? parseInt(result, 10) : undefined;
                 },
                 set: async (key, value) => {
                     await redis.set(`retry:${sessionId}:${key}`, value, 'EX', 60 * 60 * 24); 
                 },
                 del: async (key) => {
                     await redis.del(`retry:${sessionId}:${key}`);
-                }
+                },
+                flushAll: async () => {}
             } : undefined,
             // ANTI-BAN: Atualizado para Ubuntu Chrome (Evita erro 428 de handshake do WhatsApp na v2.3000+)
             browser: ['Ubuntu', 'Chrome', '20.0.04'], 
@@ -382,7 +388,8 @@ export const startSession = async (sessionId, companyId) => {
 
             if (connection === 'open') {
                 console.log(`✅ [CONECTADO] Sessão ${sessionId} online!`);
-                retries.delete(sessionId); 
+                retries.delete(sessionId);
+                bannedSessions.delete(sessionId); // Libera do bloqueio anti-ban após nova autenticação bem-sucedida
                 
                 const isBiz = await checkIsBusiness(sock);
                 
@@ -420,6 +427,7 @@ export const startSession = async (sessionId, companyId) => {
 
     } catch (error) {
         Logger.fatal('baileys', `Falha crítica ao iniciar sessão`, { sessionId, error: error.message, stack: error.stack }, companyId);
+        await releaseLock(sessionId).catch(() => {});
         handleReconnect(sessionId, companyId, 5000);
     }
 };
