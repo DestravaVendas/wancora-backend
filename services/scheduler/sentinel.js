@@ -517,14 +517,39 @@ export const internalProcessAI = async (messageData) => {
         if (leadAuth?.authorized && leadAuth.source === 'campaign' && leadAuth.offerContext) {
             systemInstruction += `\n[CONTEXTO DA CAMPANHA ENVIADA]\nVocê acabou de abordar este lead através da campanha "${leadAuth.campaignName || 'Campanha'}".\nMensagem exata enviada no disparo: "${leadAuth.offerContext}"\nDê continuidade natural a esta oferta com base na resposta do cliente.`;
         }
+        if (agent.tools_config?.crm_integration) {
+            const { data: crmLead } = await supabase
+                .from('leads')
+                .select('name, email, tags, value_potential, notes, status, pipeline_stages(name)')
+                .eq('company_id', company_id)
+                .eq('phone', phone)
+                .maybeSingle();
+            if (crmLead) {
+                const stageName = crmLead.pipeline_stages?.name || 'Não definida';
+                systemInstruction += `\n[DADOS DO LEAD NO CRM]\nEtapa do Funil: ${stageName}\nTags: ${(crmLead.tags || []).join(', ') || 'nenhuma'}\nValor Potencial: ${crmLead.value_potential ? `R$ ${crmLead.value_potential}` : 'não informado'}\nNotas: ${crmLead.notes || 'sem notas'}`;
+            }
+        }
         systemInstruction += `\n[CONTEXTO ATUAL]\nCliente: ${lead.name}\nHoje é: ${dataCompleta} às ${horaCompleta}\n${filesKnowledge}`;
 
-        // Libera as tools com base no nível do agente
+        // Libera as tools respeitando nível do agente + toggles reais de tools_config no Sênior
         let toolsConfig = [];
         if (agent.level === 'senior') {
-            toolsConfig = [{ functionDeclarations: ALL_TOOLS }];
+            const allowDrive = agent.tools_config?.drive_integration !== false;
+            const allowCalendar = agent.tools_config?.calendar_integration !== false;
+            const allowedSeniorTools = ALL_TOOLS.filter(t => {
+                if (t.name === 'search_files' || t.name === 'send_file') return allowDrive;
+                if (t.name === 'check_availability' || t.name === 'schedule_meeting') return allowCalendar;
+                return true;
+            });
+            toolsConfig = [{ functionDeclarations: allowedSeniorTools }];
         } else if (agent.level === 'pleno') {
-            toolsConfig = [{ functionDeclarations: ALL_TOOLS.filter(t => ['transfer_to_human', 'check_availability', 'schedule_meeting'].includes(t.name)) }];
+            const allowCalendar = agent.tools_config?.calendar_integration !== false;
+            const allowedPlenoTools = ALL_TOOLS.filter(t => {
+                if (t.name === 'transfer_to_human') return true;
+                if (t.name === 'check_availability' || t.name === 'schedule_meeting') return allowCalendar;
+                return false;
+            });
+            toolsConfig = [{ functionDeclarations: allowedPlenoTools }];
         } else {
             // Junior
             toolsConfig = [{ functionDeclarations: ALL_TOOLS.filter(t => t.name === 'transfer_to_human') }];
@@ -686,7 +711,7 @@ export const internalProcessAI = async (messageData) => {
                         return; // Encerra a IA imediatamente, humano assumiu
                     }
                     else if (call.name === 'search_files') {
-                        output = await searchFiles(company_id, call.args.query);
+                        output = await searchFiles(company_id, call.args.query, agent.tools_config?.drive_folder_id || null);
                     }
                     else if (call.name === 'send_file') {
                         output = await sendFile(company_id, remote_jid, call.args.google_id);

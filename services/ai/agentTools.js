@@ -11,30 +11,55 @@ const supabase = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_KEY
 /**
  * Ferramenta: Buscar Arquivos no Google Drive
  */
-export const searchFiles = async (companyId, query) => {
+export const searchFiles = async (companyId, query, folderId = null) => {
     try {
-        // 1. Tenta buscar no cache do Supabase primeiro (Fuzzy Search)
-        const { data: cachedFiles, error: rpcError } = await supabase.rpc('search_drive_files', {
-            p_company_id: companyId,
-            p_query: query,
-            p_limit: 5
-        });
+        const cleanQuery = String(query || '').trim();
 
-        if (!rpcError && cachedFiles && cachedFiles.length > 0) {
-            return { 
-                success: true, 
-                message: "Encontrei estes arquivos no Drive:",
-                files: cachedFiles.map(f => ({ id: f.google_id, name: f.name, type: f.mime_type }))
-            };
+        // 1. Se há pasta alvo configurada no Agente Sênior, busca restrita à pasta no cache primeiro
+        if (folderId) {
+            let q = supabase
+                .from('drive_cache')
+                .select('google_id, name, mime_type')
+                .eq('company_id', companyId)
+                .eq('parent_id', folderId)
+                .neq('mime_type', 'application/vnd.google-apps.folder');
+            if (cleanQuery) q = q.ilike('name', `%${cleanQuery}%`);
+            const { data: folderFiles } = await q.limit(10);
+            if (folderFiles && folderFiles.length > 0) {
+                return {
+                    success: true,
+                    message: "Encontrei estes arquivos na pasta configurada do Drive:",
+                    files: folderFiles.map(f => ({ id: f.google_id, name: f.name, type: f.mime_type }))
+                };
+            }
+        } else if (cleanQuery) {
+            // 1b. Busca global no cache do Supabase (Fuzzy Search)
+            const { data: cachedFiles, error: rpcError } = await supabase.rpc('search_drive_files', {
+                p_company_id: companyId,
+                p_query: cleanQuery,
+                p_limit: 5
+            });
+
+            if (!rpcError && cachedFiles && cachedFiles.length > 0) {
+                return { 
+                    success: true, 
+                    message: "Encontrei estes arquivos no Drive:",
+                    files: cachedFiles.map(f => ({ id: f.google_id, name: f.name, type: f.mime_type }))
+                };
+            }
         }
 
-        // 2. Fallback: Busca direta na API do Google Drive
+        // 2. Fallback: Busca direta na API do Google Drive (respeitando folderId se configurado)
         const drive = await getDriveClient(companyId);
         if (!drive) return { success: false, error: "Integração com Google Drive não configurada ou expirada." };
 
-        const safeQuery = query.replace(/'/g, "\\'");
+        const safeQuery = cleanQuery.replace(/'/g, "\\'");
+        const parts = ["trashed = false", "mimeType != 'application/vnd.google-apps.folder'"];
+        if (safeQuery) parts.push(`name contains '${safeQuery}'`);
+        if (folderId) parts.push(`'${String(folderId).replace(/'/g, "\\'")}' in parents`);
+
         const res = await drive.files.list({
-            q: `name contains '${safeQuery}' and trashed = false`,
+            q: parts.join(' and '),
             fields: 'files(id, name, mimeType, webViewLink)',
             pageSize: 5
         });
@@ -92,13 +117,22 @@ export const sendFile = async (companyId, remoteJid, googleId) => {
 
         const buffer = Buffer.from(res.data);
 
-        // 3. Envia via Gateway (origin: 'ai')
+        // 3. Envia via Gateway detectando mídia nativa (foto, vídeo, áudio ou documento)
+        const sendType = mimeType?.startsWith('image/')
+            ? 'image'
+            : mimeType?.startsWith('video/')
+                ? 'video'
+                : mimeType?.startsWith('audio/')
+                    ? 'audio'
+                    : 'document';
+
         await whatsappGateway.send({
             sessionId,
             companyId,
             to: remoteJid,
-            type: 'document',
+            type: sendType,
             url: buffer,
+            caption: sendType === 'image' || sendType === 'video' ? name.replace(/\.[^.]+$/, '') : undefined,
             fileName: name,
             mimetype: mimeType,
             origin: 'ai'

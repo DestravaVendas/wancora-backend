@@ -1,13 +1,14 @@
-
 import { Worker } from 'bullmq';
 import IORedis from 'ioredis';
 import { createClient } from "@supabase/supabase-js";
+import { GoogleGenAI } from "@google/genai";
 import { sendMessage } from '../services/baileys/sender.js';
 import { getSessionId } from '../controllers/whatsappController.js';
 import { updateCampaignStats } from '../services/crm/sync.js';
 import { aiStateStore } from '../services/ai/aiStateStore.js';
+import { campaignQueue } from './campaignQueue.js';
+import { renderCampaignMessage } from '../controllers/campaignController.js';
 import { delay } from 'baileys';
-import spintax from 'spintax';
 
 // Conexão Redis para o Worker (suporte rediss:// TLS)
 const redisUrl = process.env.REDIS_URL;
@@ -22,81 +23,239 @@ const supabase = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_KEY
     auth: { persistSession: false }
 });
 
-// Helper para Spintax
-const parseSpintax = (text) => {
-    if(!text) return "";
-    return spintax.unspin(text);
+// Calcula quantos ms faltam até a próxima abertura da janela de horário/dias (0 se já estiver dentro)
+const getDelayUntilWindowOpenMs = (win) => {
+    if (!win?.enabled) return 0;
+    const tz = win.timezone || 'America/Sao_Paulo';
+    const allowedDays = Array.isArray(win.daysOfWeek) && win.daysOfWeek.length > 0 ? win.daysOfWeek : [1, 2, 3, 4, 5];
+    const [sh, sm] = String(win.startHour || '08:00').split(':').map(Number);
+    const [eh, em] = String(win.endHour || '19:00').split(':').map(Number);
+    const startMin = (sh || 8) * 60 + (sm || 0);
+    const endMin = (eh || 19) * 60 + (em || 0);
+
+    try {
+        const now = new Date();
+        const parts = new Intl.DateTimeFormat('en-US', {
+            timeZone: tz,
+            weekday: 'short',
+            hour: '2-digit',
+            minute: '2-digit',
+            hour12: false
+        }).formatToParts(now);
+
+        const dayMap = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 };
+        const wd = dayMap[parts.find(p => p.type === 'weekday')?.value] ?? now.getDay();
+        const hr = Number(parts.find(p => p.type === 'hour')?.value || 0);
+        const mn = Number(parts.find(p => p.type === 'minute')?.value || 0);
+        const curMin = hr * 60 + mn;
+
+        if (allowedDays.includes(wd) && curMin >= startMin && curMin < endMin) {
+            return 0;
+        }
+
+        // Busca o próximo dia permitido (até 7 dias)
+        for (let offset = 0; offset <= 7; offset++) {
+            const candidateDay = (wd + offset) % 7;
+            if (!allowedDays.includes(candidateDay)) continue;
+            if (offset === 0 && curMin < startMin) {
+                return (startMin - curMin) * 60 * 1000;
+            }
+            if (offset > 0) {
+                const minutesLeftToday = 1440 - curMin;
+                const totalMinutes = minutesLeftToday + (offset - 1) * 1440 + startMin;
+                return totalMinutes * 60 * 1000;
+            }
+        }
+    } catch {
+        return 0;
+    }
+    return 60 * 60 * 1000;
 };
 
-// O Worker processa os jobs da fila 'campaign-sender'
+const personalizeWithAI = async (companyId, baseMessage, aiCfg) => {
+    if (!aiCfg?.enabled || !baseMessage) return baseMessage;
+    try {
+        const cfg = await aiStateStore.getCompanyAIConfig(companyId);
+        const apiKey = (cfg?.aiConfig?.apiKey || process.env.GEMINI_API_KEY || process.env.API_KEY || '').trim();
+        if (!apiKey) return baseMessage;
+        const ai = new GoogleGenAI({ apiKey });
+        const prompt = `Reescreva sutilmente esta mensagem de WhatsApp em PT-BR (tom: ${aiCfg.tone || 'natural'}) para soar única e humana, mantendo 100% das informações, nomes, valores e links. ${aiCfg.instructions ? `Instrução: ${aiCfg.instructions}` : ''}\nRetorne APENAS a mensagem pronta.\n\n${baseMessage}`;
+        const result = await Promise.race([
+            ai.models.generateContent({ model: 'gemini-3.5-flash-lite', contents: prompt, config: { temperature: 0.75 } }),
+            new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), 12000))
+        ]);
+        const out = result?.text?.trim();
+        return out && out.length > 5 ? out : baseMessage;
+    } catch (err) {
+        console.warn(`⚠️ [CAMPAIGN WORKER] Reescrita IA fallback (usando template original): ${err.message}`);
+        return baseMessage;
+    }
+};
+
+// O Worker processa os jobs da fila 'campaign-sender' (1 por vez para anti-ban rigoroso)
 const worker = new Worker('campaign-sender', async (job) => {
     const {
         campaignId,
+        campaignLeadRowId,
         campaignName,
         companyId,
         leadId,
         phone,
         leadName,
+        variables = {},
+        variant = 'A',
+        sequenceIndex = 0,
         messageTemplate,
+        media = null,
         enableAiFollowup: jobAiFollowup,
         followupAgentId: jobAgentId,
         aiWindowDays: jobWindowDays
     } = job.data;
 
     try {
-        console.log(`📤 [WORKER] Processando envio para ${phone} (Job: ${job.id})`);
-
-        // 1. Obter Dados da Campanha (Modo de Execução, Warmup e Follow-up IA)
+        // 1. Obter estado atual da Campanha
         const { data: campaign } = await supabase
             .from('campaigns')
-            .select('execution_mode, warmup_config, enable_ai_followup, followup_agent_id, ai_window_days')
+            .select('status, execution_mode, warmup_config, stats, enable_ai_followup, followup_agent_id, ai_window_days')
             .eq('id', campaignId)
             .single();
 
-        const isWarmup = campaign?.execution_mode === 'warmup';
-        const warmup = campaign?.warmup_config || {};
-        const enableAiFollowup = Boolean(campaign?.enable_ai_followup ?? jobAiFollowup ?? false);
-        const followupAgentId = campaign?.followup_agent_id || jobAgentId || null;
-        const aiWindowDays = Math.max(1, Math.min(Number(campaign?.ai_window_days ?? jobWindowDays ?? 7), 90));
+        if (!campaign) return;
+        if (campaign.status === 'cancelled') {
+            console.log(`🛑 [WORKER] Campanha ${campaignId} cancelada. Ignorando envio para ${phone}.`);
+            return;
+        }
+        if (campaign.status === 'paused') {
+            console.log(`⏸️ [WORKER] Campanha ${campaignId} pausada. Reagendando ${phone} em 60s.`);
+            await campaignQueue.add(`camp_${campaignId}_resume_${Date.now()}`, job.data, {
+                delay: 60_000,
+                removeOnComplete: true,
+                removeOnFail: { count: 500 }
+            });
+            return;
+        }
+        if (campaign.status === 'scheduled') {
+            await supabase.from('campaigns').update({ status: 'processing', updated_at: new Date() }).eq('id', campaignId);
+        }
 
-        // 2. Obter Sessão Ativa
-        const sessionId = await getSessionId(companyId);
+        const cfg = campaign.warmup_config || {};
+        const antiBan = cfg.antiBan || cfg;
+        const scheduleWindow = cfg.scheduleWindow || null;
+        const aiPersonalization = cfg.aiPersonalization || null;
+
+        // 2. Respeitar Janela de Horário & Dias Permitidos
+        const windowDelayMs = getDelayUntilWindowOpenMs(scheduleWindow);
+        if (windowDelayMs > 0) {
+            console.log(`🕒 [WORKER] Fora da janela permitida. Reagendando ${phone} em ${Math.round(windowDelayMs / 60000)} min.`);
+            await campaignQueue.add(`camp_${campaignId}_win_${Date.now()}`, job.data, {
+                delay: windowDelayMs,
+                removeOnComplete: true,
+                removeOnFail: { count: 500 }
+            });
+            return;
+        }
+
+        // 3. Limite Diário por Empresa (Redis)
+        const dailyLimit = Number(antiBan.daily_limit || 0);
+        if (dailyLimit > 0 && connection.status === 'ready') {
+            const todayStr = new Date().toISOString().slice(0, 10);
+            const dailyKey = `camp:daily:${companyId}:${todayStr}`;
+            const sentToday = Number(await connection.get(dailyKey) || 0);
+            if (sentToday >= dailyLimit) {
+                console.log(`🛡️ [WORKER] Limite diário (${dailyLimit}) atingido. Reagendando ${phone} para amanhã.`);
+                await campaignQueue.add(`camp_${campaignId}_day_${Date.now()}`, job.data, {
+                    delay: 12 * 60 * 60 * 1000,
+                    removeOnComplete: true,
+                    removeOnFail: { count: 500 }
+                });
+                return;
+            }
+        }
+
+        console.log(`📤 [WORKER] Enviando [${variant}] para ${phone} (Campanha: "${campaignName}" | #${sequenceIndex + 1})`);
+
+        // 4. Sessão WhatsApp
+        const sessionId = cfg.sessionId || await getSessionId(companyId);
         if (!sessionId) throw new Error("Sem conexão WhatsApp ativa para esta empresa.");
 
-        // 3. Processar Spintax e Variáveis
-        let finalMessage = parseSpintax(messageTemplate);
-        
-        // Variáveis Dinâmicas
-        const firstName = leadName ? leadName.split(' ')[0] : 'Cliente';
-        finalMessage = finalMessage.replace(/{{name}}/g, firstName);
-        finalMessage = finalMessage.replace(/{{nome}}/g, firstName);
-        finalMessage = finalMessage.replace(/{{phone}}/g, phone);
+        // 5. Renderiza Spintax + Variáveis Dinâmicas (+ Reescrita IA se ativada)
+        let finalMessage = renderCampaignMessage(messageTemplate, { name: leadName, phone, variables });
+        if (aiPersonalization?.enabled && finalMessage) {
+            finalMessage = await personalizeWithAI(companyId, finalMessage, aiPersonalization);
+        }
 
-        // 4. Delay de Segurança (Anti-Ban Humanizado)
-        // Se for Warmup, os delays são muito maiores (simulando comportamento humano lento)
-        let minWait = isWarmup ? (warmup.min_delay || 60) : 15;
-        let maxWait = isWarmup ? (warmup.max_delay || 180) : 45;
+        // 6. Delay Anti-Ban Humanizado + Pausa de Lote
+        const isWarmup = campaign.execution_mode === 'warmup';
+        const minWait = Math.max(10, Number(antiBan.min_delay || (isWarmup ? 45 : 20)));
+        const maxWait = Math.max(minWait + 5, Number(antiBan.max_delay || (isWarmup ? 120 : 55)));
+        const waitMs = Math.floor(Math.random() * (maxWait - minWait + 1) + minWait) * 1000;
 
-        const waitTime = Math.floor(Math.random() * (maxWait * 1000 - minWait * 1000 + 1) + minWait * 1000);
-        console.log(`⏳ [WORKER] Modo: ${campaign?.execution_mode || 'standard'}. Aguardando ${waitTime/1000}s para humanização...`);
-        await delay(waitTime);
+        const batchSize = Number(antiBan.batch_size || 0);
+        const batchPauseMin = Number(antiBan.batch_pause_minutes || 0);
+        if (batchSize > 0 && batchPauseMin > 0 && sequenceIndex > 0 && sequenceIndex % batchSize === 0) {
+            const pauseMs = Math.min(batchPauseMin * 60 * 1000, 15 * 60 * 1000);
+            console.log(`☕ [WORKER] Pausa de lote (#${sequenceIndex}): aguardando ${Math.round(pauseMs / 1000)}s...`);
+            await delay(pauseMs);
+        } else {
+            console.log(`⏳ [WORKER] Anti-Ban: aguardando ${(waitMs / 1000).toFixed(1)}s antes de enviar para ${phone}...`);
+            await delay(waitMs);
+        }
 
-        // 5. Enviar Mensagem (origin: 'campaign' -> anti-eco automático, NÃO pausa IA)
-        await sendMessage({
-            sessionId,
-            companyId,
-            to: phone,
-            type: 'text',
-            content: finalMessage,
-            origin: 'campaign',
-            timingConfig: {
-                min_delay_seconds: isWarmup ? 5 : 2,
-                max_delay_seconds: isWarmup ? 15 : 5
+        // 7. Envio real via Baileys v7 (texto ou mídia rica)
+        const activeMedia = media || cfg.media || null;
+        if (activeMedia?.url) {
+            await sendMessage({
+                sessionId,
+                companyId,
+                to: phone,
+                type: activeMedia.type || 'image',
+                url: activeMedia.url,
+                caption: activeMedia.type === 'ptt_live' ? '' : (finalMessage || activeMedia.caption || ''),
+                fileName: activeMedia.fileName || undefined,
+                ptt: activeMedia.type === 'ptt_live',
+                simulateRecordingSeconds: activeMedia.type === 'ptt_live' ? (Number(activeMedia.simulateRecordingSeconds) || 6) : undefined,
+                origin: 'campaign',
+                timingConfig: { min_delay_seconds: 2, max_delay_seconds: 6 }
+            });
+            if (activeMedia.type === 'ptt_live' && finalMessage) {
+                await delay(2500);
+                await sendMessage({
+                    sessionId,
+                    companyId,
+                    to: phone,
+                    type: 'text',
+                    content: finalMessage,
+                    origin: 'campaign'
+                });
             }
-        });
+        } else {
+            await sendMessage({
+                sessionId,
+                companyId,
+                to: phone,
+                type: 'text',
+                content: finalMessage,
+                origin: 'campaign',
+                timingConfig: {
+                    min_delay_seconds: antiBan.simulate_typing === false ? 0 : 2,
+                    max_delay_seconds: antiBan.simulate_typing === false ? 0 : 6
+                }
+            });
+        }
 
-        // 5.1 🧠 [BROADCAST + IA] Se a campanha habilitou follow-up por IA:
-        // Concede passe O(1) no Redis/DB, remove pausa antiga e injeta a oferta na memória de turnos
+        // Incrementa contador diário no Redis
+        if (dailyLimit > 0 && connection.status === 'ready') {
+            const todayStr = new Date().toISOString().slice(0, 10);
+            const dailyKey = `camp:daily:${companyId}:${todayStr}`;
+            await connection.incr(dailyKey);
+            await connection.expire(dailyKey, 86400 * 2);
+        }
+
+        // 8. Passe de Autorização IA (Follow-up)
+        const enableAiFollowup = Boolean(campaign.enable_ai_followup ?? jobAiFollowup ?? false);
+        const followupAgentId = campaign.followup_agent_id || jobAgentId || null;
+        const aiWindowDays = Math.max(1, Math.min(Number(campaign.ai_window_days ?? jobWindowDays ?? 7), 90));
+
         if (enableAiFollowup) {
             await Promise.all([
                 aiStateStore.authorizeLead(companyId, phone, {
@@ -104,33 +263,51 @@ const worker = new Worker('campaign-sender', async (job) => {
                     campaignId,
                     campaignName: campaignName || 'Campanha',
                     agentId: followupAgentId,
-                    offerContext: finalMessage,
+                    offerContext: finalMessage || activeMedia?.caption || '',
                     ttlSeconds: aiWindowDays * 86400
                 }),
                 aiStateStore.resumeAI(companyId, phone),
-                aiStateStore.appendSessionTurn(companyId, phone, 'model', finalMessage)
+                aiStateStore.appendSessionTurn(companyId, phone, 'model', finalMessage || `[Mídia: ${activeMedia?.type}]`)
             ]);
-            console.log(`🎯 [WORKER] Passe IA emitido para ${phone} (Campanha: "${campaignName}" | Janela: ${aiWindowDays}d | Agente: ${followupAgentId || 'auto'})`);
         }
 
-        // 5. Atualizar Status no Banco e Stats da Campanha
-        await supabase.from('campaign_leads')
-            .update({ status: 'sent', sent_at: new Date() })
-            .eq('campaign_id', campaignId)
-            .eq('lead_id', leadId);
-            
+        // 9. Atualiza campaign_leads + stats (incluindo métricas A/B)
+        if (campaignLeadRowId) {
+            await supabase.from('campaign_leads')
+                .update({ status: 'sent', sent_at: new Date() })
+                .eq('id', campaignLeadRowId);
+        } else if (leadId) {
+            await supabase.from('campaign_leads')
+                .update({ status: 'sent', sent_at: new Date() })
+                .eq('campaign_id', campaignId)
+                .eq('lead_id', leadId);
+        }
+
         await updateCampaignStats(campaignId, 'sent');
 
-        // 6. LOG NA TIMELINE DO LEAD (NOVO)
-        await supabase.from('lead_activities').insert({
-            company_id: companyId,
-            lead_id: leadId,
-            type: 'log',
-            content: `📢 Campanha Enviada: "${campaignName || 'Disparo em Massa'}"`,
-            created_at: new Date()
-        });
+        // Re-lê stats após o RPC para não sobrescrever contadores atualizados atomicamente
+        const { data: freshCamp } = await supabase
+            .from('campaigns')
+            .select('stats')
+            .eq('id', campaignId)
+            .maybeSingle();
+        const freshStats = freshCamp?.stats || campaign.stats || {};
+        const ab = freshStats.ab || { a_sent: 0, b_sent: 0, a_failed: 0, b_failed: 0 };
+        if (variant === 'B') ab.b_sent = (ab.b_sent || 0) + 1;
+        else ab.a_sent = (ab.a_sent || 0) + 1;
+        await supabase.from('campaigns').update({ stats: { ...freshStats, ab } }).eq('id', campaignId);
 
-        // 7. Verifica se restam leads pendentes para finalizar a campanha
+        if (leadId) {
+            await supabase.from('lead_activities').insert({
+                company_id: companyId,
+                lead_id: leadId,
+                type: 'log',
+                content: `📢 Disparo Rápido (${variant}): "${campaignName || 'Campanha'}"`,
+                created_at: new Date()
+            });
+        }
+
+        // 10. Verifica conclusão da campanha
         const { count: pendingCount } = await supabase
             .from('campaign_leads')
             .select('id', { count: 'exact', head: true })
@@ -147,12 +324,18 @@ const worker = new Worker('campaign-sender', async (job) => {
 
     } catch (error) {
         console.error(`❌ [WORKER] Falha para ${phone}:`, error.message);
-        
-        await supabase.from('campaign_leads')
-            .update({ status: 'failed', error_log: error.message })
-            .eq('campaign_id', campaignId)
-            .eq('lead_id', leadId);
-            
+
+        if (campaignLeadRowId) {
+            await supabase.from('campaign_leads')
+                .update({ status: 'failed', error_log: error.message })
+                .eq('id', campaignLeadRowId);
+        } else if (leadId) {
+            await supabase.from('campaign_leads')
+                .update({ status: 'failed', error_log: error.message })
+                .eq('campaign_id', campaignId)
+                .eq('lead_id', leadId);
+        }
+
         await updateCampaignStats(campaignId, 'failed');
 
         const { count: pendingCount } = await supabase
@@ -167,16 +350,16 @@ const worker = new Worker('campaign-sender', async (job) => {
                 .eq('id', campaignId)
                 .eq('company_id', companyId);
         }
-            
+
         throw error;
     }
 
-}, { 
+}, {
     connection,
-    concurrency: 1, // SERIAL: Processa 1 por vez para segurança máxima
+    concurrency: 1, // SERIAL: estritamente 1 por vez para proteção máxima
     limiter: {
-        max: 5, // Reduzido para 5 jobs
-        duration: 10000 // a cada 10s (Limite Global)
+        max: 5,
+        duration: 10000
     }
 });
 

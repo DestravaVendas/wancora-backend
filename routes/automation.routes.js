@@ -2,7 +2,14 @@
 import express from "express";
 import crypto from "crypto";
 import { RateLimiterMemory } from 'rate-limiter-flexible';
-import { createCampaign } from "../controllers/campaignController.js"; 
+import {
+    createCampaign,
+    sendCampaignTest,
+    aiRewriteCampaignCopy,
+    updateCampaignStatus,
+    getCampaignReport,
+    deleteCampaign
+} from "../controllers/campaignController.js";
 import { sendAppointmentConfirmation } from '../controllers/appointmentController.js';
 import { requireAuth } from "../middleware/auth.js";
 
@@ -68,5 +75,10 @@ router.post('/appointments/confirm',
 // Nota: requireAuth aplicado diretamente na rota (nunca router.use no prefixo raiz /api/v1,
 // para não interceptar rotas públicas de outros routers montados depois, como /cloud/google/callback).
 router.post("/campaigns/send", requireAuth, createCampaign);
+router.post("/campaigns/test-send", requireAuth, sendCampaignTest);
+router.post("/campaigns/ai-rewrite", requireAuth, aiRewriteCampaignCopy);
+router.post("/campaigns/:id/status", requireAuth, updateCampaignStatus);
+router.get("/campaigns/:id/report", requireAuth, getCampaignReport);
+router.delete("/campaigns/:id", requireAuth, deleteCampaign);
 
 export default router;

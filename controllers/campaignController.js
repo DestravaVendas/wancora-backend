@@ -1,36 +1,107 @@
-
 import { createClient } from "@supabase/supabase-js";
+import { GoogleGenAI } from "@google/genai";
+import spintax from "spintax";
 import { campaignQueue } from "../workers/campaignQueue.js";
+import { sendMessage } from "../services/baileys/sender.js";
+import { getSessionId } from "./whatsappController.js";
+import { aiStateStore } from "../services/ai/aiStateStore.js";
 
 const supabase = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_KEY, {
     auth: { persistSession: false }
 });
 
+const normalizePhone = (raw) => {
+    const digits = String(raw || '').replace(/\D/g, '');
+    if (digits.length < 10) return null;
+    if (digits.length === 10 || digits.length === 11) return `55${digits}`;
+    return digits;
+};
+
+export const renderCampaignMessage = (template, recipient) => {
+    if (!template) return '';
+    let text = spintax.unspin(String(template));
+    const fullName = String(recipient?.name || 'Cliente').trim() || 'Cliente';
+    const firstName = fullName.split(/\s+/)[0] || 'Cliente';
+    const phone = String(recipient?.phone || '');
+    const vars = recipient?.variables && typeof recipient.variables === 'object' ? recipient.variables : {};
+
+    const map = {
+        nome: fullName,
+        name: fullName,
+        primeiro_nome: firstName,
+        first_name: firstName,
+        telefone: phone,
+        phone,
+        ...Object.fromEntries(
+            Object.entries(vars).map(([k, v]) => [String(k).trim().toLowerCase(), String(v ?? '')])
+        )
+    };
+
+    text = text.replace(/\{\{\s*([^}]+?)\s*\}\}/g, (_, rawKey) => {
+        const key = String(rawKey).trim().toLowerCase();
+        return map[key] !== undefined ? map[key] : '';
+    });
+
+    return text.trim();
+};
+
+const resolveCompanyGemini = async (companyId) => {
+    const cfg = await aiStateStore.getCompanyAIConfig(companyId);
+    const apiKey = (cfg?.aiConfig?.apiKey || process.env.GEMINI_API_KEY || process.env.API_KEY || '').trim();
+    if (!apiKey) throw new Error("API Key do Gemini não configurada para esta empresa.");
+    const rawModel = cfg?.aiConfig?.model;
+    const isValid = rawModel && !/preview|gemini-1\.5|gemini-2\.0|gemini-2\.5/i.test(rawModel);
+    const model = isValid ? rawModel : 'gemini-3.5-flash-lite';
+    return { ai: new GoogleGenAI({ apiKey }), model };
+};
+
 export const createCampaign = async (req, res) => {
     const companyId = req.user.companyId;
     const {
         name,
-        selectedTags,
+        selectedTags = [],
+        stageIds = [],
+        leadIds = [],
+        customContacts = [],
+        saveCustomContactsToCrm = false,
         message,
-        scheduledAt,
+        media = null,
+        abTest = null,
+        aiPersonalization = null,
+        scheduleWindow = null,
+        antiBan = null,
+        sessionId: requestedSessionId = null,
+        scheduledAt = null,
         enableAiFollowup = false,
         followupAgentId = null,
         aiWindowDays = 7
-    } = req.body;
+    } = req.body || {};
 
-    // Validação básica
-    if (!companyId || !name || !message || !selectedTags || !Array.isArray(selectedTags) || selectedTags.length === 0) {
-        return res.status(400).json({ error: "Dados da campanha incompletos (Tags obrigatórias)." });
+    if (!companyId || !String(name || '').trim()) {
+        return res.status(400).json({ error: "Nome da campanha é obrigatório." });
+    }
+    if (!String(message || '').trim() && !media?.url) {
+        return res.status(400).json({ error: "Informe uma mensagem ou anexe uma mídia." });
+    }
+
+    const hasTags = Array.isArray(selectedTags) && selectedTags.length > 0;
+    const hasStages = Array.isArray(stageIds) && stageIds.length > 0;
+    const hasLeadIds = Array.isArray(leadIds) && leadIds.length > 0;
+    const hasCustom = Array.isArray(customContacts) && customContacts.length > 0;
+
+    if (!hasTags && !hasStages && !hasLeadIds && !hasCustom) {
+        return res.status(400).json({
+            error: "Selecione ao menos uma fonte de público (Tags, Etapas do CRM, Leads ou Planilha/Lista)."
+        });
     }
 
     const safeAiFollowup = Boolean(enableAiFollowup);
     const safeWindowDays = Math.max(1, Math.min(Number(aiWindowDays) || 7, 90));
-    let safeAgentId = safeAiFollowup && followupAgentId ? String(followupAgentId) : null;
+    const safeAgentId = safeAiFollowup && followupAgentId ? String(followupAgentId) : null;
 
     try {
-        console.log(`🚀 [CAMPAIGN] Iniciando criação: "${name}" (Empresa: ${companyId} | IA Follow-up: ${safeAiFollowup})`);
+        console.log(`🚀 [CAMPAIGN] Criando disparo rápido: "${name}" (Empresa: ${companyId})`);
 
-        // Validação Multi-Tenant do Agente vinculado (se informado)
         if (safeAgentId) {
             const { data: agentRow } = await supabase
                 .from('agents')
@@ -38,44 +109,202 @@ export const createCampaign = async (req, res) => {
                 .eq('id', safeAgentId)
                 .eq('company_id', companyId)
                 .maybeSingle();
-
             if (!agentRow) {
                 return res.status(400).json({ error: "Agente de follow-up inválido ou não pertence à empresa." });
             }
         }
 
-        // 1. Busca Leads que possuem pelo menos uma das tags (Overlaps)
-        // A lógica 'overlaps' garante que se o lead tiver ['VIP', 'SP'] e selecionarmos ['VIP'], ele vem.
-        const { data: leads, error: leadsError } = await supabase
-            .from('leads')
-            .select('id, name, phone')
-            .eq('company_id', companyId)
-            .overlaps('tags', selectedTags) 
-            .neq('status', 'archived'); // Ignora arquivados
+        // 1. Coleta e deduplica destinatários de todas as fontes escolhidas
+        const recipientMap = new Map(); // phone -> { leadId, name, phone, variables }
 
-        if (leadsError) throw leadsError;
+        const addRecipient = (item) => {
+            const phone = normalizePhone(item.phone);
+            if (!phone) return;
+            const existing = recipientMap.get(phone);
+            if (existing) {
+                recipientMap.set(phone, {
+                    leadId: existing.leadId || item.leadId || null,
+                    name: existing.name !== 'Cliente' ? existing.name : (item.name || 'Cliente'),
+                    phone,
+                    variables: { ...(existing.variables || {}), ...(item.variables || {}) }
+                });
+            } else {
+                recipientMap.set(phone, {
+                    leadId: item.leadId || null,
+                    name: String(item.name || 'Cliente').trim() || 'Cliente',
+                    phone,
+                    variables: item.variables && typeof item.variables === 'object' ? item.variables : {}
+                });
+            }
+        };
 
-        if (!leads || leads.length === 0) {
-            return res.status(404).json({ error: "Nenhum lead encontrado com as tags selecionadas." });
+        if (hasTags) {
+            const { data: tagLeads, error } = await supabase
+                .from('leads')
+                .select('id, name, phone')
+                .eq('company_id', companyId)
+                .overlaps('tags', selectedTags)
+                .neq('status', 'archived');
+            if (error) throw error;
+            (tagLeads || []).forEach(l => addRecipient({ leadId: l.id, name: l.name, phone: l.phone }));
         }
 
-        // Calcula delay real para campanhas agendadas no futuro
+        if (hasStages) {
+            const { data: stageLeads, error } = await supabase
+                .from('leads')
+                .select('id, name, phone')
+                .eq('company_id', companyId)
+                .in('pipeline_stage_id', stageIds)
+                .neq('status', 'archived');
+            if (error) throw error;
+            (stageLeads || []).forEach(l => addRecipient({ leadId: l.id, name: l.name, phone: l.phone }));
+        }
+
+        if (hasLeadIds) {
+            const { data: pickedLeads, error } = await supabase
+                .from('leads')
+                .select('id, name, phone')
+                .eq('company_id', companyId)
+                .in('id', leadIds.slice(0, 2000));
+            if (error) throw error;
+            (pickedLeads || []).forEach(l => addRecipient({ leadId: l.id, name: l.name, phone: l.phone }));
+        }
+
+        if (hasCustom) {
+            const limited = customContacts.slice(0, 5000);
+            for (const c of limited) {
+                addRecipient({
+                    leadId: null,
+                    name: c?.name || 'Cliente',
+                    phone: c?.phone,
+                    variables: c?.variables || {}
+                });
+            }
+
+            // Opcional: salvar contatos importados no CRM (sem duplicar telefone)
+            if (saveCustomContactsToCrm) {
+                const phones = Array.from(recipientMap.keys());
+                const { data: existingRows } = await supabase
+                    .from('leads')
+                    .select('id, phone')
+                    .eq('company_id', companyId)
+                    .in('phone', phones.slice(0, 1000));
+                const existingMap = new Map((existingRows || []).map(r => [normalizePhone(r.phone), r.id]));
+
+                const toInsert = [];
+                for (const [phone, rec] of recipientMap.entries()) {
+                    if (existingMap.has(phone)) {
+                        rec.leadId = existingMap.get(phone);
+                    } else if (!rec.leadId) {
+                        toInsert.push({
+                            company_id: companyId,
+                            name: rec.name,
+                            phone,
+                            tags: ['importado_campanha'],
+                            status: 'new'
+                        });
+                    }
+                }
+                if (toInsert.length > 0) {
+                    for (let i = 0; i < toInsert.length; i += 100) {
+                        const { data: inserted } = await supabase
+                            .from('leads')
+                            .insert(toInsert.slice(i, i + 100))
+                            .select('id, phone');
+                        (inserted || []).forEach(row => {
+                            const p = normalizePhone(row.phone);
+                            if (p && recipientMap.has(p)) recipientMap.get(p).leadId = row.id;
+                        });
+                    }
+                }
+            }
+        }
+
+        const recipients = Array.from(recipientMap.values());
+        if (recipients.length === 0) {
+            return res.status(404).json({ error: "Nenhum destinatário válido encontrado nas fontes selecionadas." });
+        }
+
+        // 2. Normaliza configurações de Anti-Ban, Janela, A/B e IA
+        const minDelay = Math.max(10, Math.min(Number(antiBan?.minDelaySeconds) || 20, 300));
+        const maxDelay = Math.max(minDelay + 5, Math.min(Number(antiBan?.maxDelaySeconds) || 55, 600));
+        const batchSize = Math.max(0, Math.min(Number(antiBan?.batchSize) || 15, 200));
+        const batchPauseMinutes = Math.max(0, Math.min(Number(antiBan?.batchPauseMinutes) || 5, 60));
+        const dailyLimit = Math.max(10, Math.min(Number(antiBan?.dailyLimit) || 250, 5000));
+
+        const normalizedConfig = {
+            sessionId: requestedSessionId || null,
+            media: media?.url ? {
+                type: media.type || 'image',
+                url: String(media.url),
+                caption: media.caption || '',
+                fileName: media.fileName || '',
+                simulateRecordingSeconds: Number(media.simulateRecordingSeconds) || 6
+            } : null,
+            abTest: abTest?.enabled && (String(abTest.messageB || '').trim() || abTest.mediaB?.url) ? {
+                enabled: true,
+                splitPercentA: Math.max(10, Math.min(Number(abTest.splitPercentA) || 50, 90)),
+                messageB: String(abTest.messageB || ''),
+                mediaB: abTest.mediaB?.url ? abTest.mediaB : null
+            } : { enabled: false, splitPercentA: 100, messageB: '', mediaB: null },
+            aiPersonalization: {
+                enabled: Boolean(aiPersonalization?.enabled),
+                tone: String(aiPersonalization?.tone || 'natural'),
+                instructions: String(aiPersonalization?.instructions || '').slice(0, 600)
+            },
+            scheduleWindow: {
+                enabled: Boolean(scheduleWindow?.enabled),
+                daysOfWeek: Array.isArray(scheduleWindow?.daysOfWeek) && scheduleWindow.daysOfWeek.length > 0
+                    ? scheduleWindow.daysOfWeek.map(Number)
+                    : [1, 2, 3, 4, 5],
+                startHour: scheduleWindow?.startHour || '08:00',
+                endHour: scheduleWindow?.endHour || '19:00',
+                timezone: scheduleWindow?.timezone || 'America/Sao_Paulo'
+            },
+            antiBan: {
+                preset: antiBan?.preset || 'balanced',
+                min_delay: minDelay,
+                max_delay: maxDelay,
+                batch_size: batchSize,
+                batch_pause_minutes: batchPauseMinutes,
+                daily_limit: dailyLimit,
+                simulate_typing: antiBan?.simulateTyping !== false
+            },
+            audienceSummary: {
+                tags: selectedTags,
+                stageIds,
+                leadIdsCount: hasLeadIds ? leadIds.length : 0,
+                customContactsCount: hasCustom ? customContacts.length : 0,
+                totalUnique: recipients.length
+            }
+        };
+
         const scheduledDate = scheduledAt ? new Date(scheduledAt) : new Date();
-        const delayMs = !Number.isNaN(scheduledDate.getTime())
+        const baseDelayMs = !Number.isNaN(scheduledDate.getTime())
             ? Math.max(0, scheduledDate.getTime() - Date.now())
             : 0;
 
-        // 2. Cria Registro da Campanha (Cabeçalho)
+        // 3. Cria Registro da Campanha no Supabase (usa warmup_config JSONB existente)
         const { data: campaign, error: campError } = await supabase
             .from('campaigns')
             .insert({
                 company_id: companyId,
-                name,
-                message_template: message,
+                name: String(name).trim(),
+                message_template: String(message || ''),
                 target_tags: selectedTags,
-                status: delayMs > 0 ? 'scheduled' : 'processing',
-                execution_mode: 'standard',
-                stats: { total: leads.length, processed: 0, sent: 0, failed: 0 },
+                status: baseDelayMs > 0 ? 'scheduled' : 'processing',
+                execution_mode: normalizedConfig.antiBan.preset === 'safe' ? 'warmup' : 'standard',
+                warmup_config: normalizedConfig,
+                total_leads: recipients.length,
+                processed_count: 0,
+                failed_count: 0,
+                stats: {
+                    total: recipients.length,
+                    processed: 0,
+                    sent: 0,
+                    failed: 0,
+                    ab: { a_sent: 0, b_sent: 0, a_failed: 0, b_failed: 0 }
+                },
                 scheduled_at: scheduledDate,
                 enable_ai_followup: safeAiFollowup,
                 followup_agent_id: safeAgentId,
@@ -86,62 +315,275 @@ export const createCampaign = async (req, res) => {
 
         if (campError) throw campError;
 
-        // 3. Cria Vínculos (Campaign Leads) - Bulk Insert DB
-        // Prepara o array de inserção
-        const campaignLeads = leads.map(l => ({
+        // 4. Cria Vínculos em campaign_leads (Bulk Insert em chunks)
+        const campaignLeadsPayload = recipients.map(r => ({
+            company_id: companyId,
             campaign_id: campaign.id,
-            lead_id: l.id,
+            lead_id: r.leadId || null,
             status: 'pending'
         }));
 
-        // Insere em chunks para evitar limite de payload do Postgrest
+        const insertedRows = [];
         const DB_CHUNK_SIZE = 100;
-        for (let i = 0; i < campaignLeads.length; i += DB_CHUNK_SIZE) {
-            const chunk = campaignLeads.slice(i, i + DB_CHUNK_SIZE);
-            const { error: clError } = await supabase.from('campaign_leads').insert(chunk);
+        for (let i = 0; i < campaignLeadsPayload.length; i += DB_CHUNK_SIZE) {
+            const chunk = campaignLeadsPayload.slice(i, i + DB_CHUNK_SIZE);
+            const { data: rows, error: clError } = await supabase
+                .from('campaign_leads')
+                .insert(chunk)
+                .select('id');
             if (clError) throw clError;
+            insertedRows.push(...(rows || []));
         }
 
-        // 4. Enfileira Jobs no Redis (BullMQ) - Bulk Add Redis
-        // CRÍTICO: Também fazemos chunking aqui para não estourar o Redis em campanhas massivas
-        const jobs = leads.map(lead => ({
-            name: `camp-${campaign.id}-${lead.id}`,
-            data: {
-                campaignId: campaign.id,
-                campaignName: name,
-                companyId,
-                leadId: lead.id,
-                phone: lead.phone,
-                leadName: lead.name,
-                messageTemplate: message,
-                enableAiFollowup: safeAiFollowup,
-                followupAgentId: safeAgentId,
-                aiWindowDays: safeWindowDays
-            },
-            opts: {
-                delay: delayMs,
-                removeOnComplete: true, // Remove do Redis se der sucesso para economizar memória
-                removeOnFail: { count: 500 } // Mantém logs de falha para debug
-            }
-        }));
+        // 5. Enfileira Jobs no BullMQ (sem ':' no jobId)
+        const splitA = normalizedConfig.abTest.enabled ? normalizedConfig.abTest.splitPercentA : 100;
+        const jobs = recipients.map((rec, idx) => {
+            const variant = normalizedConfig.abTest.enabled
+                ? ((idx % 100) < splitA ? 'A' : 'B')
+                : 'A';
+            const chosenTemplate = variant === 'B' ? normalizedConfig.abTest.messageB : String(message || '');
+            const chosenMedia = variant === 'B'
+                ? (normalizedConfig.abTest.mediaB || normalizedConfig.media)
+                : normalizedConfig.media;
+
+            return {
+                name: `camp_${campaign.id}_${idx}`,
+                data: {
+                    campaignId: campaign.id,
+                    campaignLeadRowId: insertedRows[idx]?.id || null,
+                    campaignName: String(name).trim(),
+                    companyId,
+                    leadId: rec.leadId || null,
+                    phone: rec.phone,
+                    leadName: rec.name,
+                    variables: rec.variables || {},
+                    variant,
+                    sequenceIndex: idx,
+                    messageTemplate: chosenTemplate,
+                    media: chosenMedia,
+                    enableAiFollowup: safeAiFollowup,
+                    followupAgentId: safeAgentId,
+                    aiWindowDays: safeWindowDays
+                },
+                opts: {
+                    delay: baseDelayMs,
+                    removeOnComplete: true,
+                    removeOnFail: { count: 500 }
+                }
+            };
+        });
 
         const REDIS_CHUNK_SIZE = 500;
         for (let i = 0; i < jobs.length; i += REDIS_CHUNK_SIZE) {
-            const chunk = jobs.slice(i, i + REDIS_CHUNK_SIZE);
-            await campaignQueue.addBulk(chunk);
+            await campaignQueue.addBulk(jobs.slice(i, i + REDIS_CHUNK_SIZE));
         }
 
-        console.log(`✅ [CAMPAIGN] Campanha criada e ${jobs.length} jobs enfileirados.`);
+        console.log(`✅ [CAMPAIGN] Disparo "${name}" enfileirado: ${jobs.length} destinatários (A/B: ${normalizedConfig.abTest.enabled}, IA: ${normalizedConfig.aiPersonalization.enabled})`);
 
-        res.status(201).json({ 
-            success: true, 
-            campaignId: campaign.id, 
-            leadsCount: leads.length,
-            message: `Campanha iniciada para ${leads.length} leads.`
+        return res.status(201).json({
+            success: true,
+            campaignId: campaign.id,
+            leadsCount: recipients.length,
+            scheduled: baseDelayMs > 0,
+            message: baseDelayMs > 0
+                ? `Campanha agendada para ${recipients.length} destinatários.`
+                : `Disparo iniciado para ${recipients.length} destinatários.`
         });
 
     } catch (error) {
         console.error("❌ [CAMPAIGN] Erro fatal ao criar:", error);
-        res.status(500).json({ error: error.message || "Erro interno ao processar campanha." });
+        return res.status(500).json({ error: error.message || "Erro interno ao processar campanha." });
+    }
+};
+
+// =============================================================================
+// ENVIO DE TESTE REAL PARA 1 WHATSAPP (Antes de lançar o disparo em massa)
+// =============================================================================
+export const sendCampaignTest = async (req, res) => {
+    const companyId = req.user.companyId;
+    const { phone, name = 'Teste', message, media = null, variables = {}, aiPersonalization = null, sessionId: reqSessionId = null } = req.body || {};
+
+    const cleanPhone = normalizePhone(phone);
+    if (!cleanPhone) return res.status(400).json({ error: "Informe um número de WhatsApp válido (com DDD)." });
+    if (!String(message || '').trim() && !media?.url) {
+        return res.status(400).json({ error: "Informe uma mensagem ou mídia para testar." });
+    }
+
+    try {
+        const sessionId = reqSessionId || await getSessionId(companyId);
+        if (!sessionId) return res.status(400).json({ error: "Nenhuma conexão WhatsApp ativa encontrada." });
+
+        let finalMessage = renderCampaignMessage(message, { name, phone: cleanPhone, variables });
+
+        if (aiPersonalization?.enabled && finalMessage) {
+            try {
+                const { ai, model } = await resolveCompanyGemini(companyId);
+                const prompt = `Reescreva a mensagem abaixo para WhatsApp em PT-BR de forma natural e humana (tom: ${aiPersonalization.tone || 'natural'}), mantendo EXATAMENTE a oferta, links, datas e nomes. ${aiPersonalization.instructions ? `Instrução extra: ${aiPersonalization.instructions}` : ''}\nRetorne APENAS a mensagem pronta.\n\nMensagem:\n${finalMessage}`;
+                const result = await ai.models.generateContent({ model, contents: prompt, config: { temperature: 0.7 } });
+                if (result.text?.trim()) finalMessage = result.text.trim();
+            } catch (aiErr) {
+                console.warn('⚠️ [CAMPAIGN TEST] Fallback sem IA:', aiErr.message);
+            }
+        }
+
+        if (media?.url) {
+            await sendMessage({
+                sessionId,
+                companyId,
+                to: cleanPhone,
+                type: media.type || 'image',
+                url: media.url,
+                caption: finalMessage || media.caption || '',
+                fileName: media.fileName || undefined,
+                ptt: media.type === 'ptt_live',
+                simulateRecordingSeconds: media.type === 'ptt_live' ? (Number(media.simulateRecordingSeconds) || 3) : undefined,
+                origin: 'campaign',
+                timingConfig: { min_delay_seconds: 1, max_delay_seconds: 2, override_typing_time: 1000 }
+            });
+            if (media.type === 'ptt_live' && finalMessage) {
+                await sendMessage({
+                    sessionId, companyId, to: cleanPhone, type: 'text', content: finalMessage, origin: 'campaign',
+                    timingConfig: { min_delay_seconds: 1, max_delay_seconds: 2, override_typing_time: 1000 }
+                });
+            }
+        } else {
+            await sendMessage({
+                sessionId,
+                companyId,
+                to: cleanPhone,
+                type: 'text',
+                content: finalMessage,
+                origin: 'campaign',
+                timingConfig: { min_delay_seconds: 1, max_delay_seconds: 2, override_typing_time: 1000 }
+            });
+        }
+
+        return res.json({ success: true, previewSent: finalMessage, to: cleanPhone });
+    } catch (error) {
+        console.error("❌ [CAMPAIGN TEST] Erro:", error);
+        return res.status(500).json({ error: error.message || "Falha ao enviar teste." });
+    }
+};
+
+// =============================================================================
+// ASSISTENTE IA DE COPY (Gera Spintax + Variante B para Teste A/B)
+// =============================================================================
+export const aiRewriteCampaignCopy = async (req, res) => {
+    const companyId = req.user.companyId;
+    const { message = '', mode = 'spintax', tone = 'consultivo', context = '' } = req.body || {};
+
+    if (!String(message || '').trim() && !String(context || '').trim()) {
+        return res.status(400).json({ error: "Escreva uma mensagem base ou um contexto para a IA trabalhar." });
+    }
+
+    try {
+        const { ai, model } = await resolveCompanyGemini(companyId);
+
+        let prompt = '';
+        if (mode === 'variant_b') {
+            prompt = `Crie uma VARIANTE B alternativa para Teste A/B de WhatsApp em PT-BR (tom: ${tone}) baseada na Variante A abaixo. Use uma abordagem/gancho diferente, mantenha variáveis como {{primeiro_nome}} se existirem e pode usar Spintax {opção1|opção2}. Retorne APENAS o texto da Variante B.\n\nVariante A:\n${message}`;
+        } else if (mode === 'spintax') {
+            prompt = `Aprimore a mensagem abaixo para disparo humanizado no WhatsApp (PT-BR, tom: ${tone}), adicionando variações naturais em formato Spintax (ex: {Oi|Olá|Tudo bem}) em saudações e trechos-chave para que cada envio seja diferente. Preserve todas as variáveis {{...}} e links. Retorne APENAS a mensagem pronta.\n\nMensagem base:\n${message || context}`;
+        } else {
+            prompt = `Crie uma mensagem persuasiva e humana para disparo de WhatsApp em PT-BR (tom: ${tone}) com Spintax natural {opção1|opção2} e variável {{primeiro_nome}}.\nContexto/Oferta: ${context || message}\nRetorne APENAS a mensagem pronta.`;
+        }
+
+        const result = await ai.models.generateContent({ model, contents: prompt, config: { temperature: 0.8 } });
+        return res.json({ success: true, text: (result.text || '').trim() });
+    } catch (error) {
+        console.error("❌ [CAMPAIGN AI] Erro:", error);
+        return res.status(500).json({ error: error.message || "Falha ao gerar texto com IA." });
+    }
+};
+
+// =============================================================================
+// CONTROLE DE STATUS (Pausar / Retomar / Cancelar) & RELATÓRIO REAL
+// =============================================================================
+export const updateCampaignStatus = async (req, res) => {
+    const companyId = req.user.companyId;
+    const { id } = req.params;
+    const { status } = req.body || {};
+
+    if (!['processing', 'paused', 'cancelled'].includes(status)) {
+        return res.status(400).json({ error: "Status inválido. Use processing, paused ou cancelled." });
+    }
+
+    try {
+        const { data, error } = await supabase
+            .from('campaigns')
+            .update({ status, updated_at: new Date() })
+            .eq('id', id)
+            .eq('company_id', companyId)
+            .select()
+            .single();
+
+        if (error || !data) return res.status(404).json({ error: "Campanha não encontrada." });
+        return res.json({ success: true, campaign: data });
+    } catch (error) {
+        return res.status(500).json({ error: error.message || "Falha ao atualizar status." });
+    }
+};
+
+export const getCampaignReport = async (req, res) => {
+    const companyId = req.user.companyId;
+    const { id } = req.params;
+
+    try {
+        const [{ data: campaign, error: cErr }, { data: rows }] = await Promise.all([
+            supabase.from('campaigns').select('*').eq('id', id).eq('company_id', companyId).single(),
+            supabase
+                .from('campaign_leads')
+                .select('id, lead_id, status, sent_at, error_log, leads(name, phone)')
+                .eq('campaign_id', id)
+                .order('sent_at', { ascending: false, nullsFirst: false })
+                .limit(100)
+        ]);
+
+        if (cErr || !campaign) return res.status(404).json({ error: "Campanha não encontrada." });
+
+        const counts = { pending: 0, sent: 0, failed: 0 };
+        (rows || []).forEach(r => {
+            if (r.status === 'sent') counts.sent++;
+            else if (r.status === 'failed') counts.failed++;
+            else counts.pending++;
+        });
+
+        return res.json({
+            success: true,
+            campaign,
+            counts,
+            recentLogs: rows || []
+        });
+    } catch (error) {
+        return res.status(500).json({ error: error.message || "Falha ao carregar relatório." });
+    }
+};
+
+export const deleteCampaign = async (req, res) => {
+    const companyId = req.user.companyId;
+    const { id } = req.params;
+
+    try {
+        // Verifica pertencimento multi-tenant antes de excluir
+        const { data: existing } = await supabase
+            .from('campaigns')
+            .select('id')
+            .eq('id', id)
+            .eq('company_id', companyId)
+            .maybeSingle();
+
+        if (!existing) return res.status(404).json({ error: "Campanha não encontrada." });
+
+        await supabase.from('campaign_leads').delete().eq('campaign_id', id);
+        const { error } = await supabase
+            .from('campaigns')
+            .delete()
+            .eq('id', id)
+            .eq('company_id', companyId);
+
+        if (error) throw error;
+        return res.json({ success: true, deletedId: id });
+    } catch (error) {
+        return res.status(500).json({ error: error.message || "Falha ao excluir campanha." });
     }
 };

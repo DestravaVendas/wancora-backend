@@ -212,6 +212,20 @@ const SIMULATOR_TOOLS = [
     }
 ];
 
+const generateWithFallback = async (ai, primaryModel, params) => {
+    try {
+        return await ai.models.generateContent({ model: primaryModel, ...params });
+    } catch (err) {
+        const msg = String(err?.message || '');
+        const isTransient = err?.status === 503 || err?.status === 429 || /503|429|UNAVAILABLE|RESOURCE_EXHAUSTED|high demand/i.test(msg);
+        if (isTransient && primaryModel !== 'gemini-3.5-flash-lite') {
+            console.warn(`⚠️ [AI PROXY] ${primaryModel} indisponível (${msg.slice(0, 80)}). Fallback para gemini-3.5-flash-lite.`);
+            return await ai.models.generateContent({ model: 'gemini-3.5-flash-lite', ...params });
+        }
+        throw err;
+    }
+};
+
 router.post("/ai/simulate", async (req, res) => {
     try {
         const { history = [], systemInstruction = '', knowledgeBase = '' } = req.body || {};
@@ -226,8 +240,7 @@ router.post("/ai/simulate", async (req, res) => {
             }).join('\n')
             : '';
 
-        const result = await ai.models.generateContent({
-            model,
+        const result = await generateWithFallback(ai, model, {
             contents: formattedHistory || 'Olá',
             config: {
                 systemInstruction: fullSystemPrompt,
@@ -255,8 +268,7 @@ router.post("/ai/smart-reply", async (req, res) => {
         const { history = '', tone = 'professional' } = req.body || {};
         const { ai, model } = await resolveCompanyGemini(req.user.companyId, 'gemini-3.5-flash-lite');
 
-        const result = await ai.models.generateContent({
-            model,
+        const result = await generateWithFallback(ai, model, {
             contents: String(history).slice(0, 6000),
             config: {
                 systemInstruction: `Você é um assistente CRM. Responda em PT-BR. Tom: ${tone}. Conciso.`
@@ -282,7 +294,7 @@ router.post("/ai/prompt-helper", async (req, res) => {
             contents = `Crie um System Instruction para um Agente de Vendas. Empresa: ${i.companyName || ''}. Produto: ${i.product || ''}. Público: ${i.audience || ''}. Tom: ${i.tone || ''}. Extra: ${i.extra || ''}. Responda apenas o prompt.`;
         }
 
-        const result = await ai.models.generateContent({ model, contents });
+        const result = await generateWithFallback(ai, model, { contents });
         return res.json({ text: result.text || '' });
     } catch (e) {
         return res.status(500).json({ error: e.message || "Falha ao gerar/otimizar prompt." });

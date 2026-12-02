@@ -828,7 +828,25 @@ export const simulateFlowDryRun = (flow, sampleLead = {}) => {
         if (current.type === 'dispatch_message') {
             const blocks = Array.isArray(current.data?.blocks) ? current.data.blocks : [];
             preview = blocks.length > 0
-                ? blocks.map(b => `[${b.type}] ${renderTemplate(b.content || b.caption || b.headerTitle || '', ctx)}`).join(' | ')
+                ? blocks.map(b => {
+                    if (b.type === 'album') {
+                        const items = Array.isArray(b.album) ? b.album : [];
+                        const cap = items.map(i => i.caption).filter(Boolean).join('; ');
+                        return `[album] ${items.length} mídia(s)${cap ? ` — ${renderTemplate(cap, ctx)}` : ''}`;
+                    }
+                    if (b.type === 'carousel') {
+                        const cards = b.carousel?.cards || [];
+                        return `[carousel] ${cards.length} card(s)${b.carousel?.bodyText ? ` — ${renderTemplate(b.carousel.bodyText, ctx)}` : ''}`;
+                    }
+                    if (b.type === 'interactive_list') {
+                        const rows = b.list?.sections?.[0]?.rows?.length || 0;
+                        return `[interactive_list] ${renderTemplate(b.content || b.list?.title || 'Menu', ctx)} (${rows} opções)`;
+                    }
+                    if (b.type === 'poll') {
+                        return `[poll] ${renderTemplate(b.poll?.name || 'Enquete', ctx)} (${(b.poll?.options || []).length} opções)`;
+                    }
+                    return `[${b.type}] ${renderTemplate(b.content || b.caption || b.headerTitle || b.fileName || '', ctx)}`;
+                }).join(' | ')
                 : renderTemplate(current.data?.content || '(vazio)', ctx);
         } else if (current.type === 'wait_delay') {
             branch = current.data?.wait_mode === 'wait_reply' ? 'replied' : 'timeout';
@@ -842,9 +860,16 @@ export const simulateFlowDryRun = (flow, sampleLead = {}) => {
             branch = 'goal_met';
             preview = `Agente IA (Objetivo: ${current.data?.objective || 'Padrão'}) -> simulando Objetivo Atingido`;
         } else if (current.type === 'condition_router') {
-            const firstRoute = Array.isArray(current.data?.routes) ? current.data.routes[0] : null;
-            branch = firstRoute?.id || 'else';
-            preview = `Roteador -> simulando rota "${firstRoute?.label || 'Senão'}"`;
+            const routes = Array.isArray(current.data?.routes) ? current.data.routes : [];
+            const replyLower = String(ctx.last_reply || '').toLowerCase();
+            const matched = routes.find(r => {
+                if (r.match_type === 'keyword_contains' && r.value) {
+                    return String(r.value).split(',').some(kw => kw.trim() && replyLower.includes(kw.trim().toLowerCase()));
+                }
+                return false;
+            }) || routes[0] || null;
+            branch = matched?.id || 'else';
+            preview = `Roteador (resposta: "${ctx.last_reply}") -> rota "${matched?.label || 'Senão'}"`;
         } else if (current.type === 'schedule_meeting') {
             branch = 'booked';
             preview = 'Agendamento -> simulando Agendado';
