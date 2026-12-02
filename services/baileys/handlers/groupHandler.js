@@ -14,7 +14,9 @@ export const handleGroupsUpsert = async (groups, companyId) => {
         const name = group.subject || null;
         
         // Extração protegida para não sobrescrever propriedades em payloads parciais (groups.update)
-        const extraData = {};
+        const extraData = {
+            is_ignored: false
+        };
         if (group.isCommunity !== undefined) {
             extraData.is_community = group.isCommunity;
         }

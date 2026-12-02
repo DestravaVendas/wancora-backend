@@ -15,6 +15,7 @@ const TURNS_TTL_SEC = 21600;                                                    
 const MAX_RECENT_TURNS = 6;                                                           // 3 trocas imediatas
 const CONFIG_CACHE_TTL_SEC = 60;                                                      // 60s
 const IGNORED_CACHE_TTL_SEC = 120;                                                    // 2 min
+const ACTIVE_SESSION_TTL_SEC = 86400;                                                 // 24 horas (sessão de atendimento)
 
 // Fallback em RAM com expiração (usado apenas se Redis estiver indisponível)
 const ramStore = new Map();
@@ -105,12 +106,14 @@ export const pauseAI = async (companyId, jidOrPhone, reason = 'human_phone', ttl
 
     if (redis) {
         await redis.set(key, payload, 'EX', ttlSec);
-        // Cancela qualquer buffer de debounce pendente da IA para este contato
+        // Cancela qualquer buffer de debounce pendente e encerra sessão ativa de atendimento
         const listKey = `ai_buffer_list:${companyId}:${contactKey}`;
         const timeKey = `ai_buffer_time:${companyId}:${contactKey}`;
-        await redis.del(listKey, timeKey);
+        const sessionKey = `ai:active_session:${companyId}:${contactKey}`;
+        await redis.del(listKey, timeKey, sessionKey);
     } else {
         ramSet(key, payload, ttlSec);
+        ramDel(`ai:active_session:${companyId}:${contactKey}`);
     }
 };
 
@@ -576,6 +579,48 @@ export const getLeadAuthorization = async (companyId, jidOrPhone) => {
     return { authorized: false };
 };
 
+// ============================================================================
+// 10. SESSÃO ATIVA DE ATENDIMENTO (Primeiro Atendimento / Palavra-Chave / Campanha)
+// Mantém o agente engajado na conversa até despedida, agendamento, handoff ou humano assumir.
+// ============================================================================
+export const setActiveAgentSession = async (companyId, jidOrPhone, sessionData, ttlSec = ACTIVE_SESSION_TTL_SEC) => {
+    const contactKey = normalizeContactKey(jidOrPhone);
+    if (!companyId || !contactKey || !sessionData?.agentId) return;
+    const key = `ai:active_session:${companyId}:${contactKey}`;
+    const payload = JSON.stringify({
+        agentId: sessionData.agentId,
+        triggerType: sessionData.triggerType || 'unknown',
+        startedAt: sessionData.startedAt || Date.now(),
+        updatedAt: Date.now()
+    });
+    const redis = getReadyRedis();
+    if (redis) await redis.set(key, payload, 'EX', ttlSec);
+    else ramSet(key, payload, ttlSec);
+};
+
+export const getActiveAgentSession = async (companyId, jidOrPhone) => {
+    const contactKey = normalizeContactKey(jidOrPhone);
+    if (!companyId || !contactKey) return null;
+    const key = `ai:active_session:${companyId}:${contactKey}`;
+    const redis = getReadyRedis();
+    const raw = redis ? await redis.get(key) : ramGet(key);
+    if (!raw) return null;
+    try {
+        return JSON.parse(raw);
+    } catch {
+        return null;
+    }
+};
+
+export const clearActiveAgentSession = async (companyId, jidOrPhone) => {
+    const contactKey = normalizeContactKey(jidOrPhone);
+    if (!companyId || !contactKey) return;
+    const key = `ai:active_session:${companyId}:${contactKey}`;
+    const redis = getReadyRedis();
+    if (redis) await redis.del(key);
+    else ramDel(key);
+};
+
 export const aiStateStore = {
     normalizeContactKey,
     markAiSent,
@@ -601,7 +646,10 @@ export const aiStateStore = {
     invalidateContactIgnored,
     authorizeLead,
     revokeLeadAuthorization,
-    getLeadAuthorization
+    getLeadAuthorization,
+    setActiveAgentSession,
+    getActiveAgentSession,
+    clearActiveAgentSession
 };
 
 export default aiStateStore;

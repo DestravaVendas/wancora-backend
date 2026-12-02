@@ -19,6 +19,7 @@ import { startAgendaWorker } from './workers/agendaWorker.js';
 import { startRetentionWorker } from './workers/retentionWorker.js';
 import { startRecoveryWatchdog } from './workers/recoveryWorker.js';
 import { startSupervisorWorker } from './workers/supervisorWorker.js';
+import { startOrchestratorWorker } from './workers/orchestratorWorker.js';
 import { startGuardianWorker } from './services/scheduler/guardianWorker.js'; // NOVO: Wancora Guardian
 import { errorHandler } from './middleware/errorHandler.js'; // NOVO: Middleware
 import { apiLimiter as redisApiLimiter } from './middleware/limiter.js'; // [SECURITY PATCH] Redis Rate Limiter
@@ -32,7 +33,9 @@ import sessionRoutes from './routes/session.routes.js';
 import messageRoutes from './routes/message.routes.js';
 import automationRoutes from './routes/automation.routes.js';
 import managementRoutes from './routes/management.routes.js';
-import cloudRoutes from './routes/cloud.routes.js'; 
+import cloudRoutes from './routes/cloud.routes.js';
+import flowRoutes from './routes/flow.routes.js';
+import './services/flow/advancedNodeExecutors.js'; 
 
 // --- GESTÃO DE ERROS FATAIS (CRASH PREVENTION) ---
 process.on('uncaughtException', (err) => {
@@ -165,6 +168,7 @@ app.use('/api/v1/message', messageRoutes);
 app.use('/api/v1', automationRoutes); 
 app.use('/api/v1/management', managementRoutes);
 app.use('/api/v1/cloud', cloudRoutes);
+app.use('/api/v1/flows', flowRoutes);
 
 // Sentry Error Handler (Antes do nosso handler customizado)
 Sentry.setupExpressErrorHandler(app);
@@ -222,6 +226,7 @@ app.listen(PORT, '0.0.0.0', () => {
             startRecoveryWatchdog(); // 🛡️ Anti-Vácuo: detecta e recupera mensagens perdidas
             startSupervisorWorker(); // 🤖 Relatórios de status via WhatsApp para o admin
             startGuardianWorker(); // 👁️ Wancora Guardian: Monitora Baileys e Gemini API
+            startOrchestratorWorker(); // 🧠 IA Orquestradora & Supervisora de Campanhas
         }
     }, 2000);
 });

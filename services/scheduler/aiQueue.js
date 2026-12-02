@@ -98,7 +98,7 @@ export const enqueueAIAfterDebounce = async (messageData) => {
             delay: BASE_DEBOUNCE_MS,
             removeOnComplete: true,
             removeOnFail: true,
-            jobId: `debounce:${company_id}:${contactKey}:${now}`
+            jobId: `debounce_${company_id}_${contactKey}_${now}`
         });
 
         console.log(`📥 [AI DEBOUNCE] Mensagem acumulada no Redis para ${contactKey}`);
@@ -172,7 +172,7 @@ if (redisConnection && shouldRunWorker) {
                         delay: TYPING_EXTEND_MS,
                         removeOnComplete: true,
                         removeOnFail: true,
-                        jobId: `debounce:${company_id}:${contactKey}:${newNow}`
+                        jobId: `debounce_${company_id}_${contactKey}_${newNow}`
                     });
                     return;
                 }
@@ -211,7 +211,7 @@ if (redisConnection && shouldRunWorker) {
                             delay: TRANSCRIPT_WAIT_MS,
                             removeOnComplete: true,
                             removeOnFail: true,
-                            jobId: `debounce:${company_id}:${contactKey}:${newNow}`
+                            jobId: `debounce_${company_id}_${contactKey}_${newNow}`
                         });
                         return;
                     }
@@ -243,7 +243,7 @@ if (redisConnection && shouldRunWorker) {
                     backoff: { type: 'exponential', delay: 15000 },
                     removeOnComplete: true,
                     removeOnFail: { count: 200 },
-                    jobId: `ai:${company_id}:${contactKey}:${Date.now()}`
+                    jobId: `ai_${company_id}_${contactKey}_${Date.now()}`
                 });
                 console.log(`🚀 [AI DEBOUNCE] Lote de ${finalMessages.length} msg(s) consolidado para ${contactKey}.`);
 

@@ -16,6 +16,7 @@ import pino from 'pino';
 import crypto from 'crypto';
 import { Logger } from '../../utils/logger.js'; 
 import { resetHistoryState } from './handlers/historyHandler.js'; // Import Vital
+import { handleGroupsUpsert } from './handlers/groupHandler.js';
 
 const INSTANCE_ID = crypto.randomUUID(); // Único por processo/container (evita colisão PID 1 no Render/Docker)
 
@@ -259,10 +260,11 @@ export const startSession = async (sessionId, companyId) => {
                 },
                 flushAll: async () => {}
             } : undefined,
-            // ANTI-BAN: Atualizado para Ubuntu Chrome (Evita erro 428 de handshake do WhatsApp na v2.3000+)
-            browser: ['Ubuntu', 'Chrome', '20.0.04'], 
-            // Configurável por env (default false para evitar pico de RAM no Render)
-            syncFullHistory: process.env.BAILEYS_SYNC_FULL_HISTORY === 'true', 
+            // ANTI-BAN & BAILEYS v7 OFICIAL: Assinatura limpa (elimina status "Pendente" no celular)
+            browser: Browsers.macOS('Chrome'),
+            // REALTIME PURO: Desliga 100% o download de histórico antigo na origem (Baileys v7 transita direto para Online)
+            syncFullHistory: false,
+            shouldSyncHistoryMessage: () => false,
             // ANTI-BAN: Comportamento humano — aparece online ao conectar (§2.1)
             markOnlineOnConnect: true,
             generateHighQualityLinkPreview: true,
@@ -410,13 +412,26 @@ export const startSession = async (sessionId, companyId) => {
                     updatePayload.name = sock.user?.name || sock.user?.verifiedName || null;
                 }
 
-                // Se já estava completo, mantém. Se não, reseta para importar.
-                if (prev?.sync_status !== 'completed') {
-                    updatePayload.sync_status = 'importing_contacts';
-                    updatePayload.sync_percent = 5;
-                }
+                // Sem download de histórico antigo: marca imediatamente como completed (100%)
+                updatePayload.sync_status = 'completed';
+                updatePayload.sync_percent = 100;
 
                 await updateInstanceStatus(sessionId, companyId, updatePayload);
+
+                // Carrega apenas Grupos e Comunidades (com hierarquia isCommunity/linkedParent) em background leve
+                setTimeout(async () => {
+                    try {
+                        const groupsMap = await sock.groupFetchAllParticipating();
+                        const groupsList = Object.values(groupsMap || {});
+                        if (groupsList.length > 0) {
+                            await handleGroupsUpsert(groupsList, companyId);
+                            console.log(`👥 [GROUPS] ${groupsList.length} grupos/comunidades sincronizados para ${sessionId}.`);
+                        }
+                    } catch (e) {
+                        Logger.warn('baileys', `Falha ao buscar grupos/comunidades no boot`, { error: e.message }, companyId);
+                    }
+                }, 3000);
+
                 setTimeout(() => subscribeToRecentChats(sock, companyId), 8000);
             }
         });

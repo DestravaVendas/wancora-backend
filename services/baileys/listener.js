@@ -1,6 +1,6 @@
 import { updateSyncStatus } from '../crm/sync.js';
 import { normalizeJid } from '../../utils/wppParsers.js';
-import { handlePresenceUpdate, handleContactsUpsert } from './handlers/contactHandler.js';
+import { handlePresenceUpdate, handleContactsLidOnly, handleContactUpdateIfExists } from './handlers/contactHandler.js';
 import { handleReceiptUpdate, handleMessageUpdate, handleReaction } from './handlers/messageHandler.js';
 import { handleHistorySync, resetHistoryState } from './handlers/historyHandler.js'; // Import atualizado
 import { handleGroupsUpsert } from './handlers/groupHandler.js'; // [NOVO] Handler de Comunidades
@@ -28,8 +28,7 @@ export const setupListeners = ({ sock, sessionId, companyId }) => {
     sock.ev.on('connection.update', async (update) => {
         const { connection } = update;
         if (connection === 'open') {
-            console.log(`⚡ [LISTENER] Conexão aberta!`);
-            await updateSyncStatus(sessionId, 'importing_contacts', 5);
+            console.log(`⚡ [LISTENER] Conexão aberta (modo Realtime Puro — sem sync de histórico).`);
         }
         if (connection === 'close') {
             // 🧹 CLEANUP: Drena a fila isolada desta sessão ao desconectar.
@@ -39,36 +38,26 @@ export const setupListeners = ({ sock, sessionId, companyId }) => {
         }
     });
 
-    // 2. PRESENÇA & CONTATOS
+    // 2. PRESENÇA & CONTATOS (SEM IMPORTAR AGENDA VELHA — APENAS LID MAP E UPDATES DE CONTATOS EXISTENTES)
     sock.ev.on('presence.update', (update) => handlePresenceUpdate(update, companyId));
     
     sock.ev.on('contacts.upsert', async (contacts) => {
-        // 1. Mantém a rotina original de salvar contatos (Que agora também gerencia LID internamente via upsertContact)
-        handleContactsUpsert(contacts, companyId);
+        // Extrai exclusivamente mapeamentos LID <-> PN para identity_map sem poluir o inbox com agenda antiga
+        handleContactsLidOnly(contacts, companyId);
     });
     
     sock.ev.on('contacts.update', async (updates) => {
-        for (const update of updates) {
-            if (update.imgUrl || update.notify) {
-                handleContactsUpsert([update], companyId);
-            }
-        }
+        // Atualiza foto/nome apenas para contatos que já existem no CRM
+        handleContactUpdateIfExists(updates, companyId);
     });
 
-    // 3. MENSAGENS (FILA)
+    // 3. MENSAGENS (REALTIME PURO — APENAS NOVAS MENSAGENS 'notify')
     sock.ev.on('messages.upsert', async ({ messages, type }) => {
-        const isRealtime = type === 'notify';
-        const nowSecs = Math.floor(Date.now() / 1000);
+        // Descarta 100% de eventos 'append' (sincronização/histórico do celular)
+        if (type !== 'notify') return;
 
         for (const msg of messages) {
-            // [PROTEÇÃO ETAPA 3] Se for 'append' (sincronização do celular) e for mais antiga que 7 dias, descarta.
-            // Isso previne que o Baileys injete lixo histórico na fila de tempo real.
-            const msgTs = Number(msg.messageTimestamp);
-            if (!isRealtime && msgTs && (nowSecs - msgTs > 604800)) {
-                continue;
-            }
-            
-            enqueueMessage(msg, sock, companyId, sessionId, isRealtime);
+            enqueueMessage(msg, sock, companyId, sessionId, true);
         }
     });
 

@@ -1,5 +1,5 @@
 import { sessions } from './connection.js';
-import { delay, generateWAMessageFromContent, proto } from 'baileys';
+import { delay, generateWAMessageFromContent, prepareWAMessageMedia, proto } from 'baileys';
 import { Sticker, StickerTypes } from 'wa-sticker-formatter';
 import { normalizeJid } from '../../utils/wppParsers.js';
 import { assertSafeExternalUrl } from '../../utils/urlGuard.js';
@@ -151,10 +151,23 @@ export const sendMessage = async ({
     contact,
     product,
     card,
-    driveFileId, 
+    driveFileId,
     companyId,
     timingConfig, // [NOVO] Configuração de tempo { min_delay, max_delay, override_typing_time }
-    origin = 'system' // 'ai' | 'human_web' | 'campaign' | 'agenda' | 'system'
+    origin = 'system', // 'ai' | 'human_web' | 'campaign' | 'agenda' | 'system'
+    // Arsenal Baileys v7 (Etapa 1 — Flow Campaigns)
+    viewOnce = false,
+    quoted = null,
+    mentions = null,
+    buttons = null,
+    list = null,
+    carousel = null,
+    album = null,
+    reaction = null,
+    headerTitle = null,
+    footer = null,
+    fallbackMode = 'auto', // 'auto' | 'poll' | 'text' | 'none'
+    simulateRecordingSeconds = null
 }, retryCount = 0) => {
     
     const session = sessions.get(sessionId);
@@ -167,7 +180,8 @@ export const sendMessage = async ({
             // Tenta novamente preservando todos os parâmetros
             return sendMessage({ 
                 sessionId, to, type, content, url, caption, fileName, mimetype, 
-                ptt, poll, location, contact, product, card, driveFileId, companyId, timingConfig, origin 
+                ptt, poll, location, contact, product, card, driveFileId, companyId, timingConfig, origin,
+                viewOnce, quoted, mentions, buttons, list, carousel, album, reaction, headerTitle, footer, fallbackMode, simulateRecordingSeconds
             }, retryCount + 1);
         }
         throw new Error("Conexão com WhatsApp perdida ou fechada durante o processo de envio.");
@@ -277,13 +291,20 @@ export const sendMessage = async ({
                 await delay(prePresenceDelay);
 
                 // 2. Sinaliza presença (typing ou recording)
-                const presenceType = (type === 'audio' && ptt) ? 'recording' : 'composing';
-                await sock.sendPresenceUpdate(presenceType, jid);
+                const isVoiceNote = (type === 'audio' && ptt) || type === 'ptt_live';
+                const presenceType = isVoiceNote ? 'recording' : 'composing';
+                if (type !== 'reaction') {
+                    await sock.sendPresenceUpdate(presenceType, jid);
+                }
 
                 // 3. Duração da presença (productionTime) — escala pelo conteúdo
                 let productionTime;
 
-                if (timingConfig?.override_typing_time) {
+                if (type === 'reaction') {
+                    productionTime = randomDelay(800, 2000);
+                } else if (isVoiceNote && simulateRecordingSeconds && Number(simulateRecordingSeconds) > 0) {
+                    productionTime = Math.min(Number(simulateRecordingSeconds) * 1000, 45000);
+                } else if (timingConfig?.override_typing_time) {
                     // IA/Sentinel comanda o tempo exato — respeitar sempre
                     productionTime = timingConfig.override_typing_time;
 
@@ -298,8 +319,8 @@ export const sendMessage = async ({
                         productionTime = randomDelay(30000, safeMax);
                     }
 
-                } else if (type === 'audio' || ptt) {
-                    productionTime = randomDelay(15000, 40000);
+                } else if (type === 'audio' || type === 'ptt_live' || ptt) {
+                    productionTime = randomDelay(8000, 20000);
 
                 } else if (type === 'sticker') {
                     productionTime = randomDelay(3000, 7000);
@@ -324,7 +345,51 @@ export const sendMessage = async ({
             // 🛡️ [ANTI-ECO DETERMINÍSTICO] Pré-gera ID e registra no Redis ANTES do envio
             // Elimina 100% da race condition quando messages.upsert (fromMe) chega antes da Promise resolver
             const preMessageId = `3EB0${crypto.randomBytes(10).toString('hex').toUpperCase()}`;
-            const sendOpts = { messageId: preMessageId };
+            const sendOpts = { messageId: preMessageId, ...(quoted ? { quoted } : {}) };
+            const validMentions = Array.isArray(mentions) && mentions.length > 0 ? mentions : undefined;
+
+            // Helper para montar botões nativeFlowMessage (Baileys v7)
+            const buildNativeFlowButtons = (btnList = []) => btnList.map((b, idx) => {
+                const btnType = b.type || 'quick_reply';
+                const id = b.id || `btn_${idx + 1}`;
+                const displayText = b.text || b.display_text || `Opção ${idx + 1}`;
+                if (btnType === 'cta_url') {
+                    return {
+                        name: 'cta_url',
+                        buttonParamsJson: JSON.stringify({ display_text: displayText, url: b.url || '', merchant_url: b.url || '' })
+                    };
+                }
+                if (btnType === 'cta_call') {
+                    return {
+                        name: 'cta_call',
+                        buttonParamsJson: JSON.stringify({ display_text: displayText, phone_number: b.phone || '' })
+                    };
+                }
+                if (btnType === 'cta_copy') {
+                    return {
+                        name: 'cta_copy',
+                        buttonParamsJson: JSON.stringify({ display_text: displayText, id, copy_code: b.copyCode || b.copy_code || '' })
+                    };
+                }
+                return {
+                    name: 'quick_reply',
+                    buttonParamsJson: JSON.stringify({ display_text: displayText, id })
+                };
+            });
+
+            const NATIVE_FLOW_ADDITIONAL_NODES = [
+                {
+                    tag: 'biz',
+                    attrs: {},
+                    content: [
+                        {
+                            tag: 'interactive',
+                            attrs: { type: 'native_flow', v: '1' },
+                            content: [{ tag: 'native_flow', attrs: { name: 'quick_reply' } }]
+                        }
+                    ]
+                }
+            ];
 
             if (origin === 'human_web' && companyId) {
                 // Humano respondeu pela tela do Wancora CRM → pausa a IA imediatamente no Redis
@@ -340,44 +405,288 @@ export const sendMessage = async ({
                 case 'text':
                     sentMsg = await sock.sendMessage(jid, { 
                         text: content || "",
+                        ...(validMentions ? { mentions: validMentions } : {})
                     }, sendOpts);
                     break;
 
                 case 'image':
-                    sentMsg = await sock.sendMessage(jid, { image: toMediaSource(url), caption: caption }, sendOpts);
+                    sentMsg = await sock.sendMessage(jid, {
+                        image: toMediaSource(url),
+                        caption: caption,
+                        ...(viewOnce ? { viewOnce: true } : {}),
+                        ...(validMentions ? { mentions: validMentions } : {})
+                    }, sendOpts);
                     break;
 
                 case 'video':
-                    sentMsg = await sock.sendMessage(jid, { video: toMediaSource(url), caption: caption, gifPlayback: false }, sendOpts);
+                    sentMsg = await sock.sendMessage(jid, {
+                        video: toMediaSource(url),
+                        caption: caption,
+                        gifPlayback: false,
+                        ...(viewOnce ? { viewOnce: true } : {}),
+                        ...(validMentions ? { mentions: validMentions } : {})
+                    }, sendOpts);
                     break;
 
+                case 'ptt_live':
                 case 'audio':
-                    if (ptt && typeof url === 'string') { 
+                    if ((ptt || type === 'ptt_live') && (typeof url === 'string' || Buffer.isBuffer(url))) {
                         try {
-                            const { buffer, waveform, duration } = await convertAudioToOpus(url);
-                            
-                            sentMsg = await sock.sendMessage(jid, {
-                                audio: buffer,
-                                ptt: true, 
-                                seconds: duration,
-                                mimetype: 'audio/ogg; codecs=opus',
-                                waveform: Buffer.from(waveform)
-                            }, sendOpts);
+                            if (typeof url === 'string') {
+                                const { buffer, waveform, duration } = await convertAudioToOpus(url);
+                                sentMsg = await sock.sendMessage(jid, {
+                                    audio: buffer,
+                                    ptt: true,
+                                    seconds: duration,
+                                    mimetype: 'audio/ogg; codecs=opus',
+                                    waveform: Buffer.from(waveform)
+                                }, sendOpts);
 
-                            if (companyId) {
-                                transcribeAudio(buffer, 'audio/ogg', companyId).then(text => {
-                                    if (text && sentMsg.key.id) {
-                                        supabase.from('messages').update({ transcription: text }).eq('whatsapp_id', sentMsg.key.id).eq('company_id', companyId).then();
-                                    }
-                                });
+                                if (companyId) {
+                                    transcribeAudio(buffer, 'audio/ogg', companyId).then(text => {
+                                        if (text && sentMsg.key.id) {
+                                            supabase.from('messages').update({ transcription: text }).eq('whatsapp_id', sentMsg.key.id).eq('company_id', companyId).then();
+                                        }
+                                    }).catch(() => {});
+                                }
+                            } else {
+                                sentMsg = await sock.sendMessage(jid, {
+                                    audio: url,
+                                    ptt: true,
+                                    mimetype: mimetype || 'audio/ogg; codecs=opus'
+                                }, sendOpts);
                             }
                         } catch (conversionError) {
-                            sentMsg = await sock.sendMessage(jid, { audio: { url }, ptt: false, mimetype: mimetype || 'audio/mp4' }, sendOpts);
+                            sentMsg = await sock.sendMessage(jid, {
+                                audio: toMediaSource(url),
+                                ptt: type === 'ptt_live',
+                                mimetype: mimetype || 'audio/mp4'
+                            }, sendOpts);
                         }
                     } else {
                         sentMsg = await sock.sendMessage(jid, { audio: toMediaSource(url), ptt: false, mimetype: mimetype || 'audio/mp4' }, sendOpts);
                     }
                     break;
+
+                case 'reaction':
+                    if (!reaction?.messageId || !reaction?.emoji) throw new Error("Dados de reação inválidos");
+                    sentMsg = await sock.sendMessage(jid, {
+                        react: {
+                            text: reaction.emoji,
+                            key: { remoteJid: jid, fromMe: Boolean(reaction.fromMe), id: reaction.messageId }
+                        }
+                    });
+                    break;
+
+                case 'album': {
+                    if (!Array.isArray(album) || album.length === 0) throw new Error("Álbum precisa de ao menos 1 mídia.");
+                    const mediaItems = album.slice(0, 10).map(item =>
+                        item.type === 'video'
+                            ? { video: toMediaSource(item.url), caption: item.caption || undefined }
+                            : { image: toMediaSource(item.url), caption: item.caption || undefined }
+                    );
+                    try {
+                        sentMsg = await sock.sendMessage(jid, { album: mediaItems }, sendOpts);
+                    } catch (albumErr) {
+                        console.warn(`⚠️ [SENDER] Fallback de álbum para envio sequencial:`, albumErr.message);
+                        for (const item of mediaItems) {
+                            sentMsg = await sock.sendMessage(jid, item);
+                            await delay(800);
+                        }
+                    }
+                    break;
+                }
+
+                case 'interactive_buttons': {
+                    if (!Array.isArray(buttons) || buttons.length === 0) throw new Error("Botões interativos inválidos.");
+                    const nativeButtons = buildNativeFlowButtons(buttons);
+                    let headerObj = { title: headerTitle || '', hasMediaAttachment: false };
+                    if (url) {
+                        try {
+                            const mediaPrepared = await prepareWAMessageMedia(
+                                { image: toMediaSource(url) },
+                                { upload: sock.waUploadToServer }
+                            );
+                            headerObj = {
+                                title: headerTitle || '',
+                                hasMediaAttachment: true,
+                                imageMessage: mediaPrepared.imageMessage
+                            };
+                        } catch (imgErr) {
+                            console.warn(`⚠️ [SENDER] Falha ao anexar imagem no header de botões:`, imgErr.message);
+                        }
+                    }
+
+                    const interactivePayload = {
+                        viewOnceMessage: {
+                            message: {
+                                messageContextInfo: { deviceListMetadata: {}, deviceListMetadataVersion: 2 },
+                                interactiveMessage: {
+                                    header: headerObj,
+                                    body: { text: content || '' },
+                                    footer: { text: footer || '' },
+                                    nativeFlowMessage: { buttons: nativeButtons }
+                                }
+                            }
+                        }
+                    };
+
+                    try {
+                        const waMsg = generateWAMessageFromContent(jid, interactivePayload, { userJid: sock.user.id, messageId: preMessageId });
+                        await sock.relayMessage(jid, waMsg.message, {
+                            messageId: preMessageId,
+                            additionalNodes: NATIVE_FLOW_ADDITIONAL_NODES
+                        });
+                        sentMsg = waMsg;
+                    } catch (btnErr) {
+                        console.warn(`⚠️ [SENDER] Botões interativos falharam (${btnErr.message}). Fallback=${fallbackMode}`);
+                        if (fallbackMode === 'none') throw btnErr;
+                        const quickReplies = buttons.filter(b => (b.type || 'quick_reply') === 'quick_reply');
+                        if ((fallbackMode === 'poll' || fallbackMode === 'auto') && quickReplies.length >= 2) {
+                            sentMsg = await sock.sendMessage(jid, {
+                                poll: {
+                                    name: content || headerTitle || 'Escolha uma opção:',
+                                    values: quickReplies.map(b => b.text || b.display_text || 'Opção'),
+                                    selectableCount: 1
+                                }
+                            });
+                        } else {
+                            const fallbackLines = buttons.map((b, i) => {
+                                const label = b.text || b.display_text || `Opção ${i + 1}`;
+                                if (b.type === 'cta_url' && b.url) return `${i + 1}. ${label}: ${b.url}`;
+                                if (b.type === 'cta_copy' && (b.copyCode || b.copy_code)) return `${i + 1}. ${label}: \`${b.copyCode || b.copy_code}\``;
+                                if (b.type === 'cta_call' && b.phone) return `${i + 1}. ${label}: ${b.phone}`;
+                                return `${i + 1}. ${label}`;
+                            }).join('\n');
+                            sentMsg = await sock.sendMessage(jid, {
+                                text: `${headerTitle ? `*${headerTitle}*\n\n` : ''}${content || ''}\n\n${fallbackLines}${footer ? `\n\n_${footer}_` : ''}`
+                            });
+                        }
+                    }
+                    break;
+                }
+
+                case 'interactive_list': {
+                    if (!list || !Array.isArray(list.sections) || list.sections.length === 0) {
+                        throw new Error("Lista interativa precisa de ao menos 1 seção.");
+                    }
+                    const listPayload = {
+                        viewOnceMessage: {
+                            message: {
+                                messageContextInfo: { deviceListMetadata: {}, deviceListMetadataVersion: 2 },
+                                interactiveMessage: {
+                                    header: { title: list.title || headerTitle || '', hasMediaAttachment: false },
+                                    body: { text: content || list.description || 'Selecione uma opção:' },
+                                    footer: { text: list.footer || footer || '' },
+                                    nativeFlowMessage: {
+                                        buttons: [
+                                            {
+                                                name: 'single_select',
+                                                buttonParamsJson: JSON.stringify({
+                                                    title: list.buttonText || 'Ver Opções',
+                                                    sections: list.sections.map(sec => ({
+                                                        title: sec.title || 'Opções',
+                                                        rows: (sec.rows || []).map((row, rIdx) => ({
+                                                            id: row.id || `row_${rIdx + 1}`,
+                                                            title: row.title || `Item ${rIdx + 1}`,
+                                                            description: row.description || ''
+                                                        }))
+                                                    }))
+                                                })
+                                            }
+                                        ]
+                                    }
+                                }
+                            }
+                        }
+                    };
+
+                    try {
+                        const waMsg = generateWAMessageFromContent(jid, listPayload, { userJid: sock.user.id, messageId: preMessageId });
+                        await sock.relayMessage(jid, waMsg.message, {
+                            messageId: preMessageId,
+                            additionalNodes: NATIVE_FLOW_ADDITIONAL_NODES
+                        });
+                        sentMsg = waMsg;
+                    } catch (listErr) {
+                        console.warn(`⚠️ [SENDER] Lista interativa falhou (${listErr.message}). Aplicando fallback texto.`);
+                        if (fallbackMode === 'none') throw listErr;
+                        const flatOptions = list.sections.flatMap(s => (s.rows || []).map(r => `• *${r.title}*${r.description ? ` — ${r.description}` : ''}`)).join('\n');
+                        sentMsg = await sock.sendMessage(jid, {
+                            text: `${list.title ? `*${list.title}*\n\n` : ''}${content || ''}\n\n${flatOptions}`
+                        });
+                    }
+                    break;
+                }
+
+                case 'carousel': {
+                    if (!carousel || !Array.isArray(carousel.cards) || carousel.cards.length === 0) {
+                        throw new Error("Carrossel precisa de ao menos 1 card.");
+                    }
+                    try {
+                        const preparedCards = [];
+                        for (const c of carousel.cards.slice(0, 10)) {
+                            let cardHeader = { title: c.title || '', hasMediaAttachment: false };
+                            if (c.imageUrl) {
+                                const media = await prepareWAMessageMedia(
+                                    { image: toMediaSource(c.imageUrl) },
+                                    { upload: sock.waUploadToServer }
+                                );
+                                cardHeader = {
+                                    title: c.title || '',
+                                    hasMediaAttachment: true,
+                                    imageMessage: media.imageMessage
+                                };
+                            }
+                            preparedCards.push({
+                                header: cardHeader,
+                                body: { text: c.body || '' },
+                                footer: { text: c.footer || '' },
+                                nativeFlowMessage: {
+                                    buttons: buildNativeFlowButtons(c.buttons || [])
+                                }
+                            });
+                        }
+
+                        const carouselPayload = {
+                            viewOnceMessage: {
+                                message: {
+                                    messageContextInfo: { deviceListMetadata: {}, deviceListMetadataVersion: 2 },
+                                    interactiveMessage: {
+                                        body: { text: carousel.bodyText || content || '' },
+                                        footer: { text: carousel.footerText || footer || '' },
+                                        header: carousel.headerText ? { title: carousel.headerText, hasMediaAttachment: false } : undefined,
+                                        carouselMessage: { cards: preparedCards }
+                                    }
+                                }
+                            }
+                        };
+
+                        const waMsg = generateWAMessageFromContent(jid, carouselPayload, { userJid: sock.user.id, messageId: preMessageId });
+                        await sock.relayMessage(jid, waMsg.message, {
+                            messageId: preMessageId,
+                            additionalNodes: NATIVE_FLOW_ADDITIONAL_NODES
+                        });
+                        sentMsg = waMsg;
+                    } catch (carouselErr) {
+                        console.warn(`⚠️ [SENDER] Carrossel falhou (${carouselErr.message}). Fallback=${fallbackMode}`);
+                        if (fallbackMode === 'none') throw carouselErr;
+                        for (const c of carousel.cards.slice(0, 10)) {
+                            const linksText = (c.buttons || [])
+                                .filter(b => b.url || b.copyCode)
+                                .map(b => `${b.text || 'Link'}: ${b.url || b.copyCode}`)
+                                .join('\n');
+                            const cardCaption = `*${c.title || ''}*\n${c.body || ''}${linksText ? `\n\n${linksText}` : ''}`.trim();
+                            if (c.imageUrl) {
+                                sentMsg = await sock.sendMessage(jid, { image: toMediaSource(c.imageUrl), caption: cardCaption });
+                            } else {
+                                sentMsg = await sock.sendMessage(jid, { text: cardCaption });
+                            }
+                            await delay(900);
+                        }
+                    }
+                    break;
+                }
 
                 case 'document':
                     sentMsg = await sock.sendMessage(jid, { document: toMediaSource(url), mimetype: mimetype || 'application/pdf', fileName: fileName || 'documento', caption: caption }, sendOpts);

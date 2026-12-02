@@ -232,6 +232,20 @@ export const buildSystemPrompt = (agent) => {
         prompt += `\n[SISTEMA DE CRENÇAS / MISSÃO ESPECÍFICA]\n${agent.prompt_instruction}\n`;
     }
 
+    // 10.1 Objetivo do Atendimento & Script Condicional (Se SIM / Se NÃO)
+    if (f.objective && String(f.objective).trim().length > 0) {
+        prompt += `\n[OBJETIVO PRINCIPAL DESTE ATENDIMENTO]\n${String(f.objective).trim()}\nQuando este objetivo for concluído com sucesso ou o cliente encerrar educadamente, finalize a última frase com a tag [END_SESSION] (ela será removida antes de enviar ao cliente).\n`;
+    }
+
+    if (f.conditional_script && String(f.conditional_script).trim().length > 0) {
+        prompt += `\n[SCRIPT E FLUXO CONDICIONAL (SIGA À RISCA)]\n${String(f.conditional_script).trim()}\n`;
+    }
+
+    // 10.2 Controle de Reações
+    if (f.enable_reactions === false) {
+        prompt += `\n[REAÇÕES DESATIVADAS]\nNUNCA use a tag [REACT: ...] em nenhuma hipótese.\n`;
+    }
+
     // 11. Contexto da Empresa
     if (p.context) {
         prompt += `\n[INFORMAÇÕES DA EMPRESA E PRODUTOS]\n${p.context}\n`;

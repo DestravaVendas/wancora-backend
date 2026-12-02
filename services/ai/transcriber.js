@@ -49,7 +49,13 @@ export const transcribeAudio = async (audioBuffer, mimeType, companyId) => {
                 ],
                 config: { temperature: 0.2 }
             });
-            return response.text?.trim() || null;
+            const parts = response?.candidates?.[0]?.content?.parts || [];
+            const extracted = parts
+                .map(p => (typeof p?.text === 'string' ? p.text : (typeof p?.audioTranscription?.text === 'string' ? p.audioTranscription.text : '')))
+                .filter(Boolean)
+                .join(' ')
+                .trim();
+            return extracted || null;
         } catch (error) {
             const msg = error?.message || '';
             const isTransient = msg.includes('503') || msg.includes('429') || error?.status === 503 || error?.status === 429;

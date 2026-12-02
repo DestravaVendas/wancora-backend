@@ -54,6 +54,55 @@ export const unwrapMessage = (msg) => {
     return { ...msg, message: content || msg.message };
 };
 
+// Extrai detalhes estruturados de respostas interativas (Botões, Listas, Carrossel)
+export const extractInteractiveReply = (msg) => {
+    if (!msg) return null;
+
+    if (msg.buttonsResponseMessage) {
+        return {
+            type: 'button',
+            id: msg.buttonsResponseMessage.selectedButtonId || null,
+            text: msg.buttonsResponseMessage.selectedDisplayText || msg.buttonsResponseMessage.selectedButtonId || null
+        };
+    }
+
+    if (msg.listResponseMessage) {
+        return {
+            type: 'list',
+            id: msg.listResponseMessage.singleSelectReply?.selectedRowId || null,
+            text: msg.listResponseMessage.title || msg.listResponseMessage.singleSelectReply?.selectedRowId || null
+        };
+    }
+
+    if (msg.templateButtonReplyMessage) {
+        return {
+            type: 'template_button',
+            id: msg.templateButtonReplyMessage.selectedId || null,
+            text: msg.templateButtonReplyMessage.selectedDisplayText || msg.templateButtonReplyMessage.selectedId || null
+        };
+    }
+
+    if (msg.interactiveResponseMessage) {
+        const nf = msg.interactiveResponseMessage.nativeFlowResponseMessage;
+        let parsedId = null;
+        let parsedText = msg.interactiveResponseMessage.body?.text || null;
+        if (nf?.paramsJson) {
+            try {
+                const parsed = JSON.parse(nf.paramsJson);
+                parsedId = parsed.id || parsed.selected_id || null;
+                parsedText = parsedText || parsed.display_text || parsed.title || parsed.id || null;
+            } catch {}
+        }
+        return {
+            type: 'interactive',
+            id: parsedId,
+            text: parsedText
+        };
+    }
+
+    return null;
+};
+
 // Extrai o texto legível de qualquer tipo de mensagem
 export const getBody = (msg) => {
     if (!msg) return null; // Retorna null em vez de string vazia para facilitar filtragem
@@ -62,14 +111,9 @@ export const getBody = (msg) => {
     if (msg.conversation) return msg.conversation;
     if (msg.extendedTextMessage?.text) return msg.extendedTextMessage.text;
 
-    // Respostas de Botões / Listas / Interativos
-    if (msg.buttonsResponseMessage?.selectedDisplayText) return msg.buttonsResponseMessage.selectedDisplayText;
-    if (msg.listResponseMessage?.title) return msg.listResponseMessage.title;
-    if (msg.templateButtonReplyMessage?.selectedDisplayText) return msg.templateButtonReplyMessage.selectedDisplayText;
-    if (msg.interactiveResponseMessage?.body?.text) return msg.interactiveResponseMessage.body.text;
-    if (msg.interactiveResponseMessage?.nativeFlowResponseMessage?.paramsJson) {
-        return msg.interactiveResponseMessage.nativeFlowResponseMessage.paramsJson;
-    }
+    // Respostas de Botões / Listas / Interativos (texto limpo, sem JSON cru)
+    const interactive = extractInteractiveReply(msg);
+    if (interactive?.text) return interactive.text;
     
     // Legendas de Mídia
     if (msg.imageMessage?.caption) return msg.imageMessage.caption;

@@ -82,6 +82,81 @@ export const handlePresenceUpdate = async (presenceUpdate, companyId) => {
 };
 
 /**
+ * Extrai apenas mapeamentos LID <-> PN de lotes contacts.upsert para identity_map,
+ * sem importar a agenda antiga do celular para a tabela contacts (evita flood no inbox).
+ */
+export const handleContactsLidOnly = async (contacts, companyId) => {
+    if (!contacts || contacts.length === 0) return;
+
+    const lidBatch = [];
+    for (const c of contacts) {
+        if (!c?.id || !c?.lid) continue;
+        const idNorm = normalizeJid(c.id);
+        const lidNorm = normalizeJid(c.lid);
+        if (!idNorm || !lidNorm || idNorm === lidNorm) continue;
+
+        let finalLid, finalPn;
+        if (idNorm.includes('@lid')) {
+            finalLid = idNorm;
+            finalPn = lidNorm;
+        } else {
+            finalPn = idNorm;
+            finalLid = lidNorm;
+        }
+
+        if (finalPn.includes('@s.whatsapp.net')) {
+            lidBatch.push({
+                lid_jid: finalLid,
+                phone_jid: finalPn,
+                company_id: companyId
+            });
+        }
+    }
+
+    if (lidBatch.length > 0) {
+        const CHUNK = 500;
+        for (let i = 0; i < lidBatch.length; i += CHUNK) {
+            await supabase
+                .from('identity_map')
+                .upsert(lidBatch.slice(i, i + CHUNK), { onConflict: 'lid_jid, company_id' })
+                .then(() => {})
+                .catch(() => {});
+        }
+    }
+};
+
+/**
+ * Atualiza foto ou push_name em contacts.update SOMENTE para contatos que já existem no CRM.
+ * Nunca cria novos registros fantasmas vindos da agenda do celular.
+ */
+export const handleContactUpdateIfExists = async (updates, companyId) => {
+    if (!updates || updates.length === 0) return;
+
+    for (const update of updates) {
+        if (!update?.id || (!update.imgUrl && !update.notify)) continue;
+        const jid = normalizeJid(update.id);
+        if (!jid || jid.includes('status@broadcast') || jid.includes('@newsletter')) continue;
+
+        const patch = { updated_at: new Date() };
+        if (update.imgUrl && typeof update.imgUrl === 'string' && update.imgUrl.startsWith('http')) {
+            patch.profile_pic_url = update.imgUrl;
+        }
+        if (update.notify && typeof update.notify === 'string' && update.notify.trim().length > 0) {
+            patch.push_name = update.notify.trim();
+        }
+        if (Object.keys(patch).length <= 1) continue;
+
+        await supabase
+            .from('contacts')
+            .update(patch)
+            .eq('jid', jid)
+            .eq('company_id', companyId)
+            .then(() => {})
+            .catch(() => {});
+    }
+};
+
+/**
  * Processa lista de contatos (Sync inicial da Agenda - Bulk Version)
  */
 export const handleContactsUpsert = async (contacts, companyId) => {

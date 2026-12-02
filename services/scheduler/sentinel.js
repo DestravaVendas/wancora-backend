@@ -144,7 +144,17 @@ const getAIClient = (apiKey) => {
     return aiInstances.get(apiKey);
 };
 
-const matchAgent = (content, lead, lastMsgDate, agents, leadAuth = null) => {
+const SESSION_TRIGGER_TYPES = new Set([
+    'campaign_reply',
+    'first_message_day',
+    'first_message_ever',
+    'keyword_exact',
+    'keyword_contains'
+]);
+
+const FAREWELL_REGEX = /^(tchau|obrigad[oa]|valeu|at[eé]\s*(logo|mais|breve|amanh[aã])|bom\s*(dia|descanso|final\s*de\s*semana)|boa\s*(tarde|noite)|flw|falou|ok\s*obrigad[oa]|blz\s*obrigad[oa]|perfeito\s*obrigad[oa])[!.\s🙏👍]*$/i;
+
+const matchAgent = (content, lead, lastMsgDate, agents, leadAuth = null, activeSession = null) => {
     if (!agents || agents.length === 0) return { agent: null, reason: 'no_agents_configured' };
     const cleanContent = content ? content.trim().toLowerCase() : '';
 
@@ -152,6 +162,15 @@ const matchAgent = (content, lead, lastMsgDate, agents, leadAuth = null) => {
     if (leadAuth?.authorized && leadAuth.agentId) {
         const pinnedAgent = agents.find(a => a.id === leadAuth.agentId);
         if (pinnedAgent) return { agent: pinnedAgent, reason: `campaign_agent_override (${leadAuth.campaignName || leadAuth.source})` };
+    }
+
+    // 0.05 Continuidade de Sessão Ativa (Primeiro Atendimento / Palavra-Chave / Campanha)
+    // Mantém o mesmo agente respondendo até o lead se despedir, agendar, pedir humano ou humano assumir.
+    if (activeSession?.agentId) {
+        const sessionAgent = agents.find(a => a.id === activeSession.agentId);
+        if (sessionAgent) {
+            return { agent: sessionAgent, reason: `active_session_continuation (${activeSession.triggerType})` };
+        }
     }
 
     // 0.1 Gatilho dedicado de Resposta de Campanha / Leads Autorizados
@@ -182,7 +201,10 @@ const matchAgent = (content, lead, lastMsgDate, agents, leadAuth = null) => {
         if (firstDay) return { agent: firstDay, reason: 'first_message_day' };
     }
 
-    const defaultAgent = agents.find(a => a.is_default) || agents.find(a => a.trigger_config?.type === 'all_messages');
+    // 🛡️ [FIX CRÍTICO] Fallback padrão SÓ aciona agentes configurados como 'all_messages' (ou sem regra restritiva).
+    // Um agente com is_default=true e trigger_config.type='campaign_reply' (ou keyword/first_message) NUNCA fura a regra!
+    const isCatchAll = (a) => !a.trigger_config?.type || a.trigger_config.type === 'all_messages';
+    const defaultAgent = agents.find(a => a.is_default && isCatchAll(a)) || agents.find(a => isCatchAll(a));
     if (defaultAgent) return { agent: defaultAgent, reason: 'default_fallback' };
 
     return { agent: null, reason: 'no_match_found' };
@@ -285,12 +307,13 @@ export const internalProcessAI = async (messageData) => {
     const phone = searchPhone;
 
     // 🧠 [PISTA 1 — ZERO LEITURA DE `messages` OU `leads` DO CHAT]
-    // Carrega em paralelo: Memória Resumida do Lead + Config/Agentes + Turnos Imediatos + Passe Whitelist/Campanha
-    const [leadMemory, companyAICfg, recentTurns, leadAuth] = await Promise.all([
+    // Carrega em paralelo: Memória Resumida do Lead + Config/Agentes + Turnos Imediatos + Passe Whitelist/Campanha + Sessão Ativa
+    const [leadMemory, companyAICfg, recentTurns, leadAuth, activeSession] = await Promise.all([
         aiStateStore.getLeadMemory(company_id, contactKey),
         aiStateStore.getCompanyAIConfig(company_id),
         aiStateStore.getRecentTurns(company_id, contactKey),
-        aiStateStore.getLeadAuthorization(company_id, contactKey)
+        aiStateStore.getLeadAuthorization(company_id, contactKey),
+        aiStateStore.getActiveAgentSession(company_id, contactKey)
     ]);
 
     // 🔒 [DEFESA EM PROFUNDIDADE — WHITELIST]
@@ -355,17 +378,68 @@ export const internalProcessAI = async (messageData) => {
         }
     }
 
-    const { agent, reason } = matchAgent(userMessage, lead, lastMsgDate, activeAgents, leadAuth);
+    const { agent, reason } = matchAgent(userMessage, lead, lastMsgDate, activeAgents, leadAuth, activeSession);
     if (!agent) {
         console.log("   ❌ Bloqueio: Nenhum agente deu Match.");
         return;
     }
+
+    let sessionShouldClose = false;
 
     // ⏰ [TIME GUARDIAN] Verificação dinâmica de horário comercial
     if (!isWithinBusinessHours(agent)) {
         const now = new Date().toLocaleTimeString('pt-BR', { timeZone: agent?.flow_config?.business_hours?.timezone || 'America/Sao_Paulo' });
         console.log(`   🌙 [TIME GUARDIAN] Bloqueio: Fora do horário configurado do Agente ${agent.name}. Hora atual: ${now}.`);
         return;
+    }
+
+    // 🛑 [STOP WORDS DETERMINÍSTICO] Se o cliente digitou uma palavra de parada configurada no agente,
+    // pausa a IA e aciona handoff imediato SEM depender do LLM.
+    const stopWords = Array.isArray(agent.stop_words)
+        ? agent.stop_words.map(w => String(w || '').trim().toLowerCase()).filter(Boolean)
+        : [];
+    const normalizedUserText = String(userMessage || '').toLowerCase();
+    const matchedStopWord = stopWords.find(sw => normalizedUserText.includes(sw));
+
+    if (matchedStopWord) {
+        console.log(`   🛑 [STOP WORD] Palavra "${matchedStopWord}" detectada para agente ${agent.name}. Pausando IA e transferindo para humano.`);
+        await aiStateStore.pauseAI(company_id, contactKey, `stop_word:${matchedStopWord}`);
+        const reportingPhones = agent.tools_config?.reporting_phones || [];
+        await handoffAndReport(
+            company_id,
+            lead.id,
+            remote_jid,
+            `Cliente solicitou atendimento humano via palavra-chave "${matchedStopWord}". Mensagem: "${String(userMessage).slice(0, 300)}"`,
+            `stop_word: ${matchedStopWord}`,
+            reportingPhones
+        ).catch(() => {});
+
+        const sessionIdStop = msgSessionId || await getSessionId(company_id);
+        if (sessionIdStop) {
+            await whatsappGateway.sendText({
+                sessionId: sessionIdStop,
+                companyId: company_id,
+                to: remote_jid,
+                text: 'Entendido! Vou transferir seu atendimento para um de nossos especialistas agora mesmo. Em instantes alguém da equipe vai falar com você.',
+                origin: 'ai',
+                timingConfig: { min_delay_seconds: 2, max_delay_seconds: 4, override_typing_time: 2000 }
+            }).catch(() => {});
+        }
+
+        const processedIdsStop = Array.isArray(messageData.batchedIds) && messageData.batchedIds.length > 0
+            ? Array.from(new Set([...messageData.batchedIds, id].filter(Boolean)))
+            : [id];
+        supabase.from('messages')
+            .update({ ai_processed: true, ai_error: null })
+            .in('whatsapp_id', processedIdsStop)
+            .eq('company_id', company_id)
+            .then(() => {}).catch(() => {});
+        return;
+    }
+
+    // 🎙️ [TRANSCRIPTION GUARD] Respeita explicitamente agent.transcription_enabled === false
+    if ((message_type === 'audio' || message_type === 'ptt') && agent.transcription_enabled === false) {
+        userMessage = '[O cliente enviou um áudio, mas a transcrição de áudio está desativada para este agente. Peça educadamente que o cliente envie a mensagem por texto.]';
     }
 
     console.log(`   🚀 Agente Acionado: ${agent.name} (${reason})`);
@@ -421,7 +495,9 @@ export const internalProcessAI = async (messageData) => {
         }
 
         let systemInstruction = buildSystemPrompt(agent);
-        const filesKnowledge = agent.knowledge_config?.text_files?.map(f => `Arquivo: ${f.name} - Link: ${f.url}`).join('\n') || '';
+        const textFilesKnowledge = agent.knowledge_config?.text_files?.map(f => `Documento: ${f.name} - Link: ${f.url}`).join('\n') || '';
+        const mediaFilesKnowledge = agent.knowledge_config?.media_files?.map(f => `Mídia (${f.type || 'arquivo'}): ${f.name}${f.caption ? ` (${f.caption})` : ''} - Link: ${f.url}`).join('\n') || '';
+        const filesKnowledge = [textFilesKnowledge, mediaFilesKnowledge].filter(Boolean).join('\n');
 
         // Consciência Temporal (Dia da semana + Data completa)
         const agora = new Date();
@@ -598,6 +674,9 @@ export const internalProcessAI = async (messageData) => {
                         }
 
                         output = await scheduleMeeting(company_id, lead.id, call.args.title, finalIso, call.args.description, lead.owner_id);
+                        if (output && !output.error) {
+                            sessionShouldClose = true; // Encerra sessão de primeiro atendimento após agendamento concluído
+                        }
                     }
                     else if (call.name === 'transfer_to_human') {
                         await aiStateStore.pauseAI(company_id, contactKey, 'ai_handoff');
@@ -639,6 +718,15 @@ export const internalProcessAI = async (messageData) => {
 
         let finalReply = response?.text;
 
+        // Tag opcional de encerramento explícito pela IA + detecção de despedida curta do cliente
+        if (finalReply && /\[END_SESSION\]/i.test(finalReply)) {
+            sessionShouldClose = true;
+            finalReply = finalReply.replace(/\[END_SESSION\]/gi, '').trim();
+        }
+        if (FAREWELL_REGEX.test(String(userMessage || '').trim())) {
+            sessionShouldClose = true;
+        }
+
         // =========================================================================
         // 🧠 FLUXO DE COMPORTAMENTO HUMANO AVANÇADO (VISUALIZAR, PENSAR, DIGITAR E QUEBRAR)
         // =========================================================================
@@ -665,15 +753,19 @@ export const internalProcessAI = async (messageData) => {
                 await whatsappGateway.markRead(sessionId, remote_jid, id);
                 console.log(`   👀 Visto Azul enviado. Aguardando delay humano configurado...`);
 
-                // 🛡️ [HUMANIZAÇÃO] Extração de Reação (React)
+                // 🛡️ [HUMANIZAÇÃO] Extração de Reação (React) — respeita flow_config.enable_reactions
                 let extractedEmoji = null;
                 const reactRegex = /\[REACT:\s*(.+?)\]/i;
                 const reactMatch = finalReply.match(reactRegex);
                 if (reactMatch) {
                     extractedEmoji = reactMatch[1].trim();
                     finalReply = finalReply.replace(reactRegex, '').trim();
-                    console.log(`   ❤️ Reação detectada: ${extractedEmoji}`);
-                    await whatsappGateway.react(sessionId, remote_jid, id, extractedEmoji);
+                    if (agent.flow_config?.enable_reactions !== false) {
+                        console.log(`   ❤️ Reação detectada: ${extractedEmoji}`);
+                        await whatsappGateway.react(sessionId, remote_jid, id, extractedEmoji);
+                    } else {
+                        console.log(`   🚫 Reação [${extractedEmoji}] suprimida (enable_reactions=false).`);
+                    }
                 }
 
                 // 🛡️ [HUMANIZAÇÃO] Atraso extra para escutar áudio + Microfone Azul
@@ -764,11 +856,22 @@ export const internalProcessAI = async (messageData) => {
                     }
                 }
 
-                // 🧠 [MEMÓRIA RESUMIDA] Salva turno no Redis e atualiza resumo curto em background (zero latência)
+                // 🧠 [MEMÓRIA RESUMIDA + SESSÃO DE ATENDIMENTO]
                 if (sentChunks.length > 0) {
                     const replyJoined = sentChunks.join('\n');
                     await aiStateStore.appendSessionTurn(company_id, contactKey, 'user', userMessage);
                     await aiStateStore.appendSessionTurn(company_id, contactKey, 'model', replyJoined);
+
+                    if (sessionShouldClose) {
+                        await aiStateStore.clearActiveAgentSession(company_id, contactKey);
+                        console.log(`   🏁 [SESSÃO] Atendimento encerrado para ${contactKey} (agendamento/despedida).`);
+                    } else if (SESSION_TRIGGER_TYPES.has(agent.trigger_config?.type)) {
+                        await aiStateStore.setActiveAgentSession(company_id, contactKey, {
+                            agentId: agent.id,
+                            triggerType: agent.trigger_config.type,
+                            startedAt: activeSession?.startedAt || Date.now()
+                        });
+                    }
 
                     updateLeadMemoryAsync(ai, {
                         companyId: company_id,

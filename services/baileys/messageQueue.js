@@ -84,7 +84,7 @@ export const enqueueMessage = async (msg, sock, companyId, sessionId, isRealtime
             backoff: { type: 'exponential', delay: 3000 },
             removeOnComplete: true,
             removeOnFail: { count: 200 },
-            jobId: `msg:${sessionId}:${msg.key?.id}` // Idempotência baseada em ID de mensagem
+            jobId: `msg_${sessionId}_${msg.key?.id}` // Idempotência baseada em ID de mensagem (sem ':' — BullMQ v5)
         });
     } catch (e) {
         console.error(`❌ [MESSAGE QUEUE] Falha ao enfileirar no Redis (fallback para RAM):`, e.message);

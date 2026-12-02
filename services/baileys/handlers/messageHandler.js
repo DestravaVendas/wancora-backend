@@ -1,10 +1,12 @@
-import { getContentType, normalizeJid, unwrapMessage, getBody } from '../../../utils/wppParsers.js';
+import { getContentType, normalizeJid, unwrapMessage, getBody, extractInteractiveReply } from '../../../utils/wppParsers.js';
 import { getAggregateVotesInPollMessage } from 'baileys';
 import { createClient } from '@supabase/supabase-js';
 import { Logger } from '../../../utils/logger.js';
 import { enqueueAIAfterDebounce } from '../../scheduler/aiQueue.js';
 import { aiStateStore } from '../../ai/aiStateStore.js';
 import { enqueueMirrorTask } from '../../crm/dbMirrorQueue.js';
+import { resumeWaitingFlowOnMessage, matchAndTriggerKeywordFlows } from '../../flow/flowExecutionEngine.js';
+import { handleOrchestratorWhatsAppCommand } from '../../flow/orchestratorService.js';
 import getRedisClient from '../../redisClient.js';
 import { identityResolver } from '../pipelines/identityPipeline.js';
 import { mediaPipeline } from '../pipelines/mediaPipeline.js';
@@ -168,37 +170,75 @@ export const handleMessage = async (msg, sock, companyId, sessionId, isRealtime 
                     console.log(`✋ [PISTA 1] Humano respondeu pelo celular para ${jid}. IA pausada no Redis.`);
                 }
             } else {
-                // Mensagem recebida de cliente: checa blacklist, trava de pausa e modo de escuta (todos O(1) no Redis)
-                const [ignored, pauseState, companyAICfg] = await Promise.all([
-                    aiStateStore.isContactIgnored(companyId, jid),
-                    aiStateStore.isAIPaused(companyId, jid),
-                    aiStateStore.getCompanyAIConfig(companyId)
-                ]);
+                // 🧠 [IA ORQUESTRADORA — WHITELIST DE GESTORES] Comandos gerenciais pelo WhatsApp do responsável
+                const orchRes = await handleOrchestratorWhatsAppCommand({
+                    companyId,
+                    sessionId,
+                    remoteJid: jid,
+                    text: normalizedContent
+                }).catch(() => ({ handled: false }));
 
-                let blockedByWhitelist = false;
-                const listeningMode = companyAICfg?.aiConfig?.listening_mode || 'open';
-
-                if (!ignored && !pauseState.paused && listeningMode === 'whitelist_only') {
-                    const authPass = await aiStateStore.getLeadAuthorization(companyId, jid);
-                    if (!authPass?.authorized) {
-                        blockedByWhitelist = true;
-                        console.log(`🔒 [PISTA 1 - WHITELIST] Contato ${jid} sem passe ativo. IA silenciosa.`);
-                    }
-                }
-
-                if (ignored || pauseState.paused || blockedByWhitelist) {
-                    baseMessageData.ai_processed = true; // Evita Recovery Watchdog tentar reprocessar
+                if (orchRes?.handled) {
+                    baseMessageData.ai_processed = true;
                 } else {
-                    // Se for áudio/PTT, inicia transcrição direta RAM -> Redis em paralelo (zero Storage/DB)
-                    if (type === 'audioMessage' || type === 'pttMessage') {
-                        mediaPipeline.transcribeAudioDirectToRedis(msgId, unwrapped, companyId, sock).catch(() => {});
-                    }
+                    // ⚡ [FLOW ENGINE O(1)] Se o contato está aguardando resposta num fluxo de campanha, acorda o fluxo!
+                    const interactiveReply = extractInteractiveReply(unwrapped.message);
+                    const flowResume = await resumeWaitingFlowOnMessage({
+                        companyId,
+                        remoteJid: jid,
+                        text: normalizedContent,
+                        interactiveReply,
+                        messageId: msgId
+                    }).catch(() => ({ handled: false, delegateToAi: false }));
 
-                    // Dispara imediatamente para o Debounce/Observador no Redis
-                    enqueueAIAfterDebounce({
-                        ...baseMessageData,
-                        push_name: pushName || null
-                    });
+                    if (flowResume?.handled && !flowResume?.delegateToAi) {
+                        baseMessageData.ai_processed = true;
+                    } else {
+                        // ⚡ [FLOW KEYWORD TRIGGER O(1)] Verifica se a mensagem dispara algum fluxo ativo por palavra-chave
+                        const kwFlow = await matchAndTriggerKeywordFlows({
+                            companyId,
+                            remoteJid: jid,
+                            text: normalizedContent,
+                            pushName
+                        }).catch(() => ({ triggered: false }));
+
+                        if (kwFlow?.triggered) {
+                            baseMessageData.ai_processed = true;
+                        } else {
+                            // Mensagem recebida de cliente: checa blacklist, trava de pausa e modo de escuta (todos O(1) no Redis)
+                            const [ignored, pauseState, companyAICfg] = await Promise.all([
+                                aiStateStore.isContactIgnored(companyId, jid),
+                                aiStateStore.isAIPaused(companyId, jid),
+                                aiStateStore.getCompanyAIConfig(companyId)
+                            ]);
+
+                            let blockedByWhitelist = false;
+                            const listeningMode = companyAICfg?.aiConfig?.listening_mode || 'open';
+
+                            if (!ignored && !pauseState.paused && listeningMode === 'whitelist_only') {
+                                const authPass = await aiStateStore.getLeadAuthorization(companyId, jid);
+                                if (!authPass?.authorized) {
+                                    blockedByWhitelist = true;
+                                    console.log(`🔒 [PISTA 1 - WHITELIST] Contato ${jid} sem passe ativo. IA silenciosa.`);
+                                }
+                            }
+
+                            if (ignored || pauseState.paused || blockedByWhitelist) {
+                                baseMessageData.ai_processed = true; // Evita Recovery Watchdog tentar reprocessar
+                            } else {
+                                // Se for áudio/PTT, inicia transcrição direta RAM -> Redis em paralelo (zero Storage/DB)
+                                if (type === 'audioMessage' || type === 'pttMessage') {
+                                    mediaPipeline.transcribeAudioDirectToRedis(msgId, unwrapped, companyId, sock).catch(() => {});
+                                }
+
+                                // Dispara imediatamente para o Debounce/Observador no Redis
+                                enqueueAIAfterDebounce({
+                                    ...baseMessageData,
+                                    push_name: pushName || null
+                                });
+                            }
+                        }
+                    }
                 }
             }
         }

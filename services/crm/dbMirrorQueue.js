@@ -66,11 +66,12 @@ const processMirrorJob = async ({
     const sessionEntry = sessions.get(sessionId);
     const sock = sessionEntry?.sock;
 
-    // 1. Garantia de Contato (Agenda Visual)
+    // 1. Garantia de Contato (Agenda Visual — toda conversa nova entra visível no inbox)
     if (!isGroup) {
         await upsertContact(jid, companyId, pushName, null, false, null, false, null, {
             push_name: pushName,
-            last_message_at: new Date()
+            last_message_at: new Date(),
+            ...(isRealtime ? { is_ignored: false } : {})
         });
     } else if (participantJid && !fromMe && pushName) {
         await upsertContact(participantJid, companyId, null, null, false, null, false, null, {
