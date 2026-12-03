@@ -38,6 +38,11 @@ export const renderTemplate = (rawText, ctx = {}) => {
     } catch {}
 
     const firstName = ctx.lead_name ? String(ctx.lead_name).trim().split(/\s+/)[0] : 'Cliente';
+    let saudacao = 'Olá';
+    try {
+        const hr = Number(new Intl.DateTimeFormat('en-US', { timeZone: 'America/Sao_Paulo', hour: '2-digit', hour12: false }).format(new Date()));
+        saudacao = hr >= 5 && hr < 12 ? 'Bom dia' : hr >= 12 && hr < 18 ? 'Boa tarde' : 'Boa noite';
+    } catch {}
     const vars = {
         nome: firstName,
         name: firstName,
@@ -47,6 +52,9 @@ export const renderTemplate = (rawText, ctx = {}) => {
         lead_name: ctx.lead_name || 'Cliente',
         empresa: ctx.company_name || '',
         campaign_name: ctx.campaign_name || '',
+        saudacao,
+        saudacao_lower: saudacao.toLowerCase(),
+        greeting: saudacao,
         last_reply: ctx.last_reply || '',
         last_button_id: ctx.last_button_id || '',
         summary: ctx.summary || ctx.last_reply || 'Lead qualificado pela campanha.'

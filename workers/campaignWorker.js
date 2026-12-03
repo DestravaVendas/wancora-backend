@@ -178,8 +178,8 @@ const worker = new Worker('campaign-sender', async (job) => {
         const sessionId = cfg.sessionId || await getSessionId(companyId);
         if (!sessionId) throw new Error("Sem conexão WhatsApp ativa para esta empresa.");
 
-        // 5. Renderiza Spintax + Variáveis Dinâmicas (+ Reescrita IA se ativada)
-        let finalMessage = renderCampaignMessage(messageTemplate, { name: leadName, phone, variables });
+        // 5. Renderiza Spintax + Variáveis Dinâmicas ({{saudacao}}, {{primeiro_nome}}, etc.)
+        let finalMessage = renderCampaignMessage(messageTemplate, { name: leadName, phone, variables }, scheduleWindow?.timezone);
         if (aiPersonalization?.enabled && finalMessage) {
             finalMessage = await personalizeWithAI(companyId, finalMessage, aiPersonalization);
         }

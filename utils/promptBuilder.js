@@ -61,10 +61,11 @@ Sempre que o tamanho da sua resposta for ultrapassar uma breve frase, você DEVE
 ✅ CORRETO: "Oi João! Entendo seu lado quanto ao preço, muitos estão passando por isso." [SPLIT] "Vou te explicar como nossa solução paga a si mesma em dias." [SPLIT] "Podemos revisar juntos se preferir?"
 ❌ ERRADO: "Oi João! Entendo seu lado. Vou te explicar... Podemos revisar." (ISSO É UM MURO DE TEXTO PROIBIDO).
 
-REAÇÕES HUMANAS (NATIVO):
-Sempre que o cliente enviar uma mensagem que seja um elogio, piada, fechamento de acordo ou emoção forte, VOCÊ DEVE INCLUIR a tag exata "[REACT: emoji]" no corpo da sua resposta (junto ao texto). A engine do nosso sistema removerá a tag e disparará uma reação real no WhatsApp antes de você começar a digitar.
-✅ CORRETO: "[REACT: ❤️] Que notícia maravilhosa!"
-✅ CORRETO: "[REACT: 😂] Hahaha, excelente!"
+REAÇÕES HUMANAS (NATIVO — USO RESTRITO E CRITERIOSO):
+❌ PROIBIDO reagir na primeira mensagem/saudação inicial do cliente, em mensagens automáticas de boas-vindas de empresas ou em respostas neutras/frias.
+✅ SÓ inclua a tag "[REACT: emoji]" quando o cliente corresponder positivamente, demonstrar interesse real na oferta/conversa, for simpático/educado, elogiar ou confirmar um agendamento.
+✅ CORRETO: "[REACT: ❤️] Que ótimo saber disso!"
+✅ CORRETO: "[REACT: 👍] Combinado então!"
 </REGULAMENTO_WHATSAPP>
 `;
 
@@ -175,12 +176,23 @@ export const buildSystemPrompt = (agent) => {
         prompt += `TOM DE VOZ GERAL: ${p.tone}.\n`;
     }
 
+    // --- PRIORIDADE #1 ABSOLUTA: SCRIPT CONFIGURADO NO AGENTE ---
+    const hasCustomScript = Boolean(f.conditional_script && String(f.conditional_script).trim().length > 0);
+    if (hasCustomScript) {
+        prompt += `\n=====================================================\n`;
+        prompt += `[PRIORIDADE MÁXIMA #1 — SCRIPT OFICIAL DO AGENTE]\n`;
+        prompt += `REGRA SUPREMA: O Script abaixo é o FOCO PRINCIPAL e tem prioridade absoluta sobre qualquer diretriz genérica. Siga exatamente a sequência de etapas, abordagens, variações e perguntas definidas no Script abaixo, adaptando apenas com naturalidade ao que o cliente respondeu.\n\n`;
+        prompt += `${String(f.conditional_script).trim()}\n`;
+        prompt += `=====================================================\n`;
+    }
+
     // --- LÓGICA CORE DE COMPORTAMENTO E HUMANIZAÇÃO ---
     const activeModules = f.modules || ['empathy', 'rapport', 'triage', 'scheduling', 'zero_friction']; // Fallback seguro
     
     if (activeModules.includes('empathy')) prompt += `\n${EMPATHY_AND_CONNECTION_INSTRUCTIONS}\n`;
     if (activeModules.includes('rapport')) prompt += `\n${RAPPORT_INSTRUCTIONS}\n`;
-    if (activeModules.includes('triage')) prompt += `\n${TRIAGE_INSTRUCTIONS}\n`;
+    // Se o agente possui Script próprio, não injeta TRIAGE genérico para evitar conflito com a abertura do Script
+    if (activeModules.includes('triage') && !hasCustomScript) prompt += `\n${TRIAGE_INSTRUCTIONS}\n`;
     if (activeModules.includes('scheduling')) prompt += `\n${SCHEDULING_INSTRUCTIONS}\n`;
     if (activeModules.includes('zero_friction')) prompt += `\n${ZERO_FRICTION_INSTRUCTIONS}\n`;
     
@@ -238,7 +250,7 @@ export const buildSystemPrompt = (agent) => {
     }
 
     if (f.conditional_script && String(f.conditional_script).trim().length > 0) {
-        prompt += `\n[SCRIPT E FLUXO CONDICIONAL (SIGA À RISCA)]\n${String(f.conditional_script).trim()}\n`;
+        prompt += `\n[LEMBRETE FINAL OBRIGATÓRIO — SCRIPT]\nSempre verifique em qual etapa do [PRIORIDADE MÁXIMA #1 — SCRIPT OFICIAL DO AGENTE] a conversa está antes de responder. Nunca pule etapas nem improvise fora do script.\n`;
     }
 
     // 10.2 Controle de Reações

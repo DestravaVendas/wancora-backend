@@ -19,13 +19,30 @@ const normalizePhone = (raw) => {
     return digits;
 };
 
-export const renderCampaignMessage = (template, recipient) => {
+const getGreetingByTime = (timezone = 'America/Sao_Paulo') => {
+    try {
+        const hourStr = new Intl.DateTimeFormat('en-US', {
+            timeZone: timezone,
+            hour: '2-digit',
+            hour12: false
+        }).format(new Date());
+        const hour = Number(hourStr);
+        if (hour >= 5 && hour < 12) return 'Bom dia';
+        if (hour >= 12 && hour < 18) return 'Boa tarde';
+        return 'Boa noite';
+    } catch {
+        return 'Olá';
+    }
+};
+
+export const renderCampaignMessage = (template, recipient, timezone = 'America/Sao_Paulo') => {
     if (!template) return '';
     let text = resolveSpintax(String(template));
     const fullName = String(recipient?.name || 'Cliente').trim() || 'Cliente';
     const firstName = fullName.split(/\s+/)[0] || 'Cliente';
     const phone = String(recipient?.phone || '');
     const vars = recipient?.variables && typeof recipient.variables === 'object' ? recipient.variables : {};
+    const saudacao = getGreetingByTime(timezone);
 
     const map = {
         nome: fullName,
@@ -34,6 +51,9 @@ export const renderCampaignMessage = (template, recipient) => {
         first_name: firstName,
         telefone: phone,
         phone,
+        saudacao,
+        saudacao_lower: saudacao.toLowerCase(),
+        greeting: saudacao,
         ...Object.fromEntries(
             Object.entries(vars).map(([k, v]) => [String(k).trim().toLowerCase(), String(v ?? '')])
         )

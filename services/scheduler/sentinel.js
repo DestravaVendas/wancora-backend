@@ -779,17 +779,19 @@ export const internalProcessAI = async (messageData) => {
                 console.log(`   👀 Visto Azul enviado. Aguardando delay humano configurado...`);
 
                 // 🛡️ [HUMANIZAÇÃO] Extração de Reação (React) — respeita flow_config.enable_reactions
+                // Trava dura: NUNCA reage na 1ª mensagem do lead (só após engajamento positivo real).
                 let extractedEmoji = null;
+                const userTurnsBeforeThis = chatHistory.filter(m => m.role === 'user').length;
                 const reactRegex = /\[REACT:\s*(.+?)\]/i;
                 const reactMatch = finalReply.match(reactRegex);
                 if (reactMatch) {
                     extractedEmoji = reactMatch[1].trim();
                     finalReply = finalReply.replace(reactRegex, '').trim();
-                    if (agent.flow_config?.enable_reactions !== false) {
+                    if (agent.flow_config?.enable_reactions !== false && userTurnsBeforeThis >= 1) {
                         console.log(`   ❤️ Reação detectada: ${extractedEmoji}`);
                         await whatsappGateway.react(sessionId, remote_jid, id, extractedEmoji);
                     } else {
-                        console.log(`   🚫 Reação [${extractedEmoji}] suprimida (enable_reactions=false).`);
+                        console.log(`   🚫 Reação [${extractedEmoji}] suprimida (${userTurnsBeforeThis < 1 ? '1ª mensagem do lead' : 'enable_reactions=false'}).`);
                     }
                 }
 

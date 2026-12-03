@@ -69,6 +69,22 @@ export const normalizeContactKey = (jidOrPhone) => {
     return digits || str;
 };
 
+/**
+ * Gera variantes equivalentes para celulares brasileiros (com e sem 9º dígito).
+ * Ex: '5541992928800' <-> '554192928800'
+ */
+export const getBrPhoneVariants = (jidOrPhone) => {
+    const base = normalizeContactKey(jidOrPhone);
+    if (!base) return [];
+    const set = new Set([base]);
+    if (/^55\d{2}9\d{8}$/.test(base)) {
+        set.add(base.slice(0, 4) + base.slice(5)); // remove 9º dígito
+    } else if (/^55\d{2}[6-9]\d{7}$/.test(base)) {
+        set.add(base.slice(0, 4) + '9' + base.slice(4)); // adiciona 9º dígito
+    }
+    return Array.from(set);
+};
+
 // ============================================================================
 // 1. ANTI-ECO (IDs enviados pela IA / Automações)
 // ============================================================================
@@ -520,35 +536,44 @@ export const revokeLeadAuthorization = async (companyId, jidOrPhone) => {
 };
 
 export const getLeadAuthorization = async (companyId, jidOrPhone) => {
-    const contactKey = normalizeContactKey(jidOrPhone);
-    if (!companyId || !contactKey) return { authorized: false };
+    const variants = getBrPhoneVariants(jidOrPhone);
+    if (!companyId || variants.length === 0) return { authorized: false };
+    const contactKey = variants[0];
 
-    const key = `ai:allow:${companyId}:${contactKey}`;
     const redis = getReadyRedis();
-    const cached = redis ? await redis.get(key) : ramGet(key);
 
-    if (cached === 'NONE') {
+    // 1. Tenta cache Redis/RAM em todas as variantes (com e sem 9º dígito BR)
+    let allNegative = true;
+    for (const vKey of variants) {
+        const key = `ai:allow:${companyId}:${vKey}`;
+        const cached = redis ? await redis.get(key) : ramGet(key);
+        if (cached && cached !== 'NONE') {
+            try {
+                const parsed = JSON.parse(cached);
+                if (parsed.authorized && (!parsed.expiresAt || parsed.expiresAt > Date.now())) {
+                    return parsed;
+                }
+            } catch {}
+        }
+        if (cached !== 'NONE') allNegative = false;
+    }
+
+    if (allNegative) {
         return { authorized: false };
     }
 
-    if (cached) {
-        try {
-            const parsed = JSON.parse(cached);
-            if (parsed.authorized && (!parsed.expiresAt || parsed.expiresAt > Date.now())) {
-                return parsed;
-            }
-        } catch {}
-    }
-
-    // Cache miss: consulta leve na tabela dedicada ai_lead_memories
+    // 2. Cache miss: consulta em lote na tabela ai_lead_memories para todas as variantes BR
     try {
-        const { data } = await supabase
+        const { data: rows } = await supabase
             .from('ai_lead_memories')
-            .select('ai_authorized_until, ai_auth_source, ai_auth_campaign_id, ai_auth_campaign_name, ai_auth_agent_id, ai_auth_context')
+            .select('contact_key, ai_authorized_until, ai_auth_source, ai_auth_campaign_id, ai_auth_campaign_name, ai_auth_agent_id, ai_auth_context')
             .eq('company_id', companyId)
-            .eq('contact_key', contactKey)
-            .maybeSingle();
+            .in('contact_key', variants)
+            .not('ai_authorized_until', 'is', null)
+            .order('ai_authorized_until', { ascending: false })
+            .limit(1);
 
+        const data = rows?.[0];
         if (data?.ai_authorized_until) {
             const expiresAt = new Date(data.ai_authorized_until).getTime();
             const remainingSec = Math.floor((expiresAt - Date.now()) / 1000);
@@ -563,18 +588,22 @@ export const getLeadAuthorization = async (companyId, jidOrPhone) => {
                     expiresAt
                 };
                 const serialized = JSON.stringify(payload);
-                if (redis) await redis.set(key, serialized, 'EX', remainingSec);
-                else ramSet(key, serialized, remainingSec);
+                for (const vKey of variants) {
+                    const key = `ai:allow:${companyId}:${vKey}`;
+                    if (redis) await redis.set(key, serialized, 'EX', remainingSec);
+                    else ramSet(key, serialized, remainingSec);
+                }
                 return payload;
             }
         }
     } catch {
-        // Silencioso (ex: colunas ainda não migradas)
+        // Silencioso
     }
 
-    // Grava cache negativo curto para manter hot path O(1) no Redis
-    if (redis) await redis.set(key, 'NONE', 'EX', NEGATIVE_ALLOW_CACHE_TTL_SEC);
-    else ramSet(key, 'NONE', NEGATIVE_ALLOW_CACHE_TTL_SEC);
+    // Grava cache negativo curto na chave principal
+    const primaryKey = `ai:allow:${companyId}:${contactKey}`;
+    if (redis) await redis.set(primaryKey, 'NONE', 'EX', NEGATIVE_ALLOW_CACHE_TTL_SEC);
+    else ramSet(primaryKey, 'NONE', NEGATIVE_ALLOW_CACHE_TTL_SEC);
 
     return { authorized: false };
 };

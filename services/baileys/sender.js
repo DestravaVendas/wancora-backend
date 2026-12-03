@@ -792,6 +792,41 @@ export const sendMessage = async ({
                 await aiStateStore.markAiSent(sessionId, sentMsg.key.id, origin);
             }
 
+            // Espelho visual no Chat: mensagens enviadas por Campanhas, IA ou Agenda são gravadas
+            // em public.messages para aparecerem imediatamente no /chat e no Inbox!
+            if (origin !== 'human_web' && companyId && sentMsg?.key?.id) {
+                const displayBody = content || caption || (type === 'document' && fileName ? fileName : `[${type}]`);
+                const cleanPhone = jid.includes('@s.whatsapp.net') ? jid.split('@')[0].replace(/\D/g, '') : null;
+
+                (async () => {
+                    try {
+                        if (!jid.includes('@g.us')) {
+                            await supabase.from('contacts').upsert({
+                                company_id: companyId,
+                                jid,
+                                ...(cleanPhone ? { phone: cleanPhone } : {}),
+                                last_message_at: new Date(),
+                                is_ignored: false,
+                                updated_at: new Date()
+                            }, { onConflict: 'company_id, jid' });
+                        }
+                        await supabase.from('messages').upsert({
+                            company_id: companyId,
+                            session_id: sessionId,
+                            remote_jid: jid,
+                            whatsapp_id: sentMsg.key.id,
+                            from_me: true,
+                            message_type: type || 'text',
+                            content: displayBody,
+                            media_url: typeof url === 'string' ? url : null,
+                            status: 'sent',
+                            ai_processed: true,
+                            created_at: new Date()
+                        }, { onConflict: 'remote_jid, whatsapp_id' });
+                    } catch {}
+                })();
+            }
+
             return sentMsg;
 
         } catch (err) {
