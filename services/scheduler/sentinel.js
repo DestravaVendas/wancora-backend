@@ -7,6 +7,7 @@ import { getSessionId } from "../../controllers/whatsappController.js";
 import { scheduleMeeting, handoffAndReport, checkAvailability, searchFiles, sendFile } from "../ai/agentTools.js";
 import { Logger } from "../../utils/logger.js";
 import { buildSystemPrompt } from "../../utils/promptBuilder.js";
+import getRedisClient from "../redisClient.js";
 import { EventEmitter } from "events";
 
 const supabase = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_KEY, {
@@ -19,23 +20,97 @@ export const aiBus = new EventEmitter();
 
 const processingLock = new Set();
 const aiInstances = new Map();
+const botQuarantineMemory = new Map(); // Fallback em RAM para quarentena de outra IA/Bot (TTL 30 min)
+const BOT_QUARANTINE_TTL_SEC = 30 * 60;
+
+const setBotQuarantine = async (companyId, contactKey, reason) => {
+    const key = `ai:bot_quarantine:${companyId}:${contactKey}`;
+    const redis = getRedisClient();
+    if (redis && redis.status === 'ready') {
+        try {
+            await redis.set(key, reason || 'bot', 'EX', BOT_QUARANTINE_TTL_SEC);
+            return;
+        } catch {}
+    }
+    botQuarantineMemory.set(key, { reason: reason || 'bot', expiresAt: Date.now() + BOT_QUARANTINE_TTL_SEC * 1000 });
+};
+
+const clearBotQuarantine = async (companyId, contactKey) => {
+    const key = `ai:bot_quarantine:${companyId}:${contactKey}`;
+    const redis = getRedisClient();
+    if (redis && redis.status === 'ready') {
+        try { await redis.del(key); } catch {}
+    }
+    botQuarantineMemory.delete(key);
+};
+
+const getBotQuarantine = async (companyId, contactKey) => {
+    const key = `ai:bot_quarantine:${companyId}:${contactKey}`;
+    const redis = getRedisClient();
+    if (redis && redis.status === 'ready') {
+        try {
+            const val = await redis.get(key);
+            return val || null;
+        } catch {}
+    }
+    const entry = botQuarantineMemory.get(key);
+    if (!entry || entry.expiresAt < Date.now()) {
+        botQuarantineMemory.delete(key);
+        return null;
+    }
+    return entry.reason;
+};
+
+// Heurística para destravar quarentena apenas quando há sinal claro de humano real assumindo a conversa
+const looksLikeHumanTakeover = (text) => {
+    const raw = String(text || '').trim();
+    if (!raw) return false;
+    if (/^\[(Imagem|Arquivo|Vídeo|Áudio|Mídia)/i.test(raw)) return false;
+    // Sinais explícitos de humano real falando
+    const humanSignals = [
+        /\b(sou\s+o|sou\s+a|aqui\s+[eé]\s+o|aqui\s+[eé]\s+a)\s+[a-záéíóúâêôãõç]+/i,
+        /\b(dono|propriet[aá]rio|gerente|diretor|respons[aá]vel|s[oó]cio)\b/i,
+        /\b(pode\s+(falar|mandar|ligar)|manda\s+aqui|fala\s+aqui|quem\s+[eé]|do\s+que\s+se\s+trata|sobre\s+o\s+que\s+[eé]|qual\s+o\s+assunto)\b/i,
+        /\b(n[aã]o\s+tenho\s+interesse|agora\s+n[aã]o|pode\s+ligar|me\s+liga)\b/i
+    ];
+    if (humanSignals.some(rx => rx.test(raw))) return true;
+    // Mensagem curta e informal sem cara de menu/catálogo (<= 55 chars, 1 linha, sem asteriscos de lista)
+    if (raw.length <= 55 && !raw.includes('\n') && !raw.includes('*') && !/como\s+posso\s+ajudar/i.test(raw)) {
+        return true;
+    }
+    return false;
+};
 
 // Helper de Atraso Humano
 const delay = (ms) => new Promise(resolve => setTimeout(resolve, ms));
 const randomDelay = (min, max) => Math.floor(Math.random() * (max - min + 1) + min);
 
+const wordOverlapRatio = (a, b) => {
+    const tokenize = (s) => String(s || '')
+        .toLowerCase()
+        .replace(/[^\p{L}\p{N}\s]/gu, ' ')
+        .split(/\s+/)
+        .filter(w => w.length >= 3);
+    const setA = new Set(tokenize(a));
+    const setB = new Set(tokenize(b));
+    if (setA.size < 4 || setB.size < 4) return 0;
+    let common = 0;
+    for (const w of setA) if (setB.has(w)) common++;
+    return common / Math.max(setA.size, setB.size);
+};
+
 /**
- * 🤖 [ANTI-BOT GUARD — CAMADA 1]
- * Detecta mensagens automáticas de WhatsApp Business, URAs/menus numéricos,
- * mensagens de ausência e bots/outras IAs para evitar que nossa IA responda robôs.
+ * 🤖 [ANTI-BOT / ANTI-IA GUARD — CAMADA 1 (0 TOKENS)]
+ * Detecta mensagens automáticas de WhatsApp Business, URAs/menus (numéricos ou bullets),
+ * catálogos automáticos, bots de captura, loops de repetição e padrões de outras IAs.
  * Retorna { isBot: boolean, reason: string | null }.
  */
-export const detectAutomatedOrBotMessage = (text, isFirstUserTurn = false) => {
+export const detectAutomatedOrBotMessage = (text, isFirstUserTurn = false, recentTurns = []) => {
     const raw = String(text || '').trim();
     if (!raw) return { isBot: false, reason: null };
     const lower = raw.toLowerCase();
 
-    // 1. Sinais explícitos de automação, URA, ausência ou outra IA (qualquer turno)
+    // 1. Sinais explícitos de automação, URA, ausência, catálogo ou outra IA (qualquer turno)
     const explicitBotPatterns = [
         /mensagem\s+autom[aá]tica/i,
         /atendimento\s+autom[aá]tico/i,
@@ -49,10 +124,20 @@ export const detectAutomatedOrBotMessage = (text, isFirstUserTurn = false) => {
         /aguarde\s+(um\s+momento|que\s+em\s+breve)/i,
         /digite\s+(o\s+n[uú]mero|a\s+op[cç][aã]o|1\b)/i,
         /escolha\s+uma\s+(das\s+)?op[cç][oõ]es/i,
-        /selecione\s+uma\s+op[cç][aã]o/i,
+        /selecione\s+(uma\s+op[cç][aã]o|o\s+setor)/i,
+        /favor\s+responder\s+apenas\s+com/i,
+        /desculpe,?\s*n[aã]o\s+entendi/i,
         /para\s+falar\s+com\s+(um\s+)?(atendente|humano|consultor)/i,
         /protocolo\s*(de\s+atendimento)?\s*[:#]\s*\d+/i,
-        /avalie\s+(nosso|o)\s+atendimento/i
+        /avalie\s+(nosso|o)\s+atendimento/i,
+        /vou\s+(repassar|encaminhar)\s+(o\s+)?seu\s+contato\s+[aà]\s+equipe/i,
+        /vou\s+te\s+mostrar\s+(as|os)\s+.+\s+com\s+os\s+valores/i,
+        /como\s+podemos\s+te\s+atender\s+hoje/i,
+        /como\s+posso\s+ajudar\s+voc[eê]\s+hoje/i,
+        /voc[eê]\s+quer\s+ver\s*:/i,
+        /vi\s+que\s+seu\s+ddd\s+[eé]\s+de\s+outra\s+regi[aã]o/i,
+        /^qual\s+[eé]\s+(o\s+)?seu\s+nome\??$/i,
+        /sou\s+a\s+\w+,?\s+atendente\s+d[ao]\s+/i
     ];
     for (const rx of explicitBotPatterns) {
         if (rx.test(raw)) {
@@ -60,13 +145,42 @@ export const detectAutomatedOrBotMessage = (text, isFirstUserTurn = false) => {
         }
     }
 
-    // 2. Menu numérico URA (2+ linhas no formato "1 - ...", "2) ...", "1️⃣ ...")
-    const menuLines = raw.split('\n').filter(line => /^\s*([1-9]\s*[-.)–]|[\u0031-\u0039]\uFE0F?\u20E3)\s+\S+/.test(line));
-    if (menuLines.length >= 2) {
-        return { isBot: true, reason: `ura_menu:${menuLines.length}_options` };
+    // 2. Menu de opções URA (numérico "1 -", "1️⃣" OU lista de opções "* OPÇÃO", "• OPÇÃO", "- OPÇÃO")
+    const lines = raw.split('\n');
+    const numericMenuLines = lines.filter(line => /^\s*([1-9]\s*[-.)–]|[\u0031-\u0039]\uFE0F?\u20E3)\s+\S+/.test(line));
+    if (numericMenuLines.length >= 2) {
+        return { isBot: true, reason: `ura_numeric_menu:${numericMenuLines.length}_options` };
+    }
+    const bulletMenuLines = lines.filter(line => /^\s*([*•\-👉🔹▶️✅])\s+[A-ZÁÉÍÓÚÂÊÔÃÕÇ0-9]{2,}/.test(line));
+    if (bulletMenuLines.length >= 2) {
+        return { isBot: true, reason: `ura_bullet_menu:${bulletMenuLines.length}_options` };
     }
 
-    // 3. Saudações automáticas típicas de WhatsApp Business / CRM na 1ª resposta do contato
+    // 3. Gafe de Loop / Repetição da outra IA (repetiu mesma estrutura de frase/menu nos últimos turnos)
+    if (Array.isArray(recentTurns) && recentTurns.length > 0 && raw.length >= 25) {
+        const recentUserTexts = recentTurns
+            .filter(t => t.role === 'user' && t.text)
+            .slice(-5)
+            .map(t => String(t.text).trim());
+
+        for (const prev of recentUserTexts) {
+            if (prev.length >= 25 && wordOverlapRatio(raw, prev) >= 0.7) {
+                return { isBot: true, reason: 'ai_loop_repetition' };
+            }
+        }
+    }
+
+    // 4. Rajada automática de mídia/catálogo sem legenda (ex: bot enviando 10 fotos de produtos)
+    if (/^\[(Imagem|Arquivo|Vídeo|Mídia)/i.test(raw) && Array.isArray(recentTurns) && recentTurns.length > 0) {
+        const lastUserMsgs = recentTurns.filter(t => t.role === 'user').slice(-2);
+        const mediaBurst = lastUserMsgs.filter(t => /^\[(Imagem|Arquivo|Vídeo|Mídia)/i.test(String(t.text || ''))).length >= 1;
+        const catalogLeadIn = lastUserMsgs.some(t => /mostrar|valores|cat[aá]logo|modelos|op[cç][oõ]es/i.test(String(t.text || '')));
+        if (mediaBurst || catalogLeadIn) {
+            return { isBot: true, reason: 'bot_catalog_media_burst' };
+        }
+    }
+
+    // 5. Saudações automáticas típicas de WhatsApp Business / CRM na 1ª resposta do contato
     if (isFirstUserTurn) {
         const autoGreetingPatterns = [
             /seja\s+bem[- ]?vind[oa]\(?(a)?\)?\s+(à|ao|a)\b/i,
@@ -82,11 +196,9 @@ export const detectAutomatedOrBotMessage = (text, isFirstUserTurn = false) => {
         for (const rx of autoGreetingPatterns) {
             if (rx.test(raw)) hits++;
         }
-        // Saudação automática clara (qualquer 1 padrão forte + mensagem institucional > 60 chars, ou 2+ padrões)
         if (hits >= 2 || (hits >= 1 && raw.length >= 55)) {
             return { isBot: true, reason: `business_auto_greeting:hits=${hits}` };
         }
-        // Fluxo de bot de captura que dispara "Qual é seu nome?" logo após saudação automática
         if (lower.includes('qual é seu nome') && (lower.includes('bem-vindo') || lower.includes('felizes com sua mensagem') || raw.length > 70)) {
             return { isBot: true, reason: 'bot_name_capture_greeting' };
         }
@@ -539,12 +651,13 @@ export const internalProcessAI = async (messageData) => {
         }
 
 
-        // 🤖 [ANTI-BOT GUARD — CAMADA 1]
-        // Verifica antes de gastar cota do Gemini se a mensagem é saudação automática, URA ou robô.
+        // 🤖 [ANTI-BOT / ANTI-IA GUARD — CAMADA 1 & QUARENTENA (0 TOKENS)]
+        // Verifica antes de gastar cota do Gemini se a mensagem é saudação automática, URA, loop ou outra IA.
         const isFirstUserTurn = !recentTurns || recentTurns.filter(t => t.role === 'user').length === 0;
-        const botCheck = detectAutomatedOrBotMessage(userMessage, isFirstUserTurn);
+        const botCheck = detectAutomatedOrBotMessage(userMessage, isFirstUserTurn, recentTurns);
         if (botCheck.isBot) {
-            console.log(`   🤖 [ANTI-BOT GUARD] Mensagem automática/robô detectada (${botCheck.reason}) para ${contactKey}. IA em silêncio aguardando humano real.`);
+            console.log(`   🤖 [ANTI-IA GUARD] Robô/outra IA detectada (${botCheck.reason}) para ${contactKey}. Ativando quarentena 30min (0 tokens) aguardando humano real.`);
+            await setBotQuarantine(company_id, contactKey, botCheck.reason);
             supabase.from('messages')
                 .update({ ai_processed: true, ai_error: 'BOT_DETECTED' })
                 .eq('whatsapp_id', id)
@@ -552,6 +665,25 @@ export const internalProcessAI = async (messageData) => {
                 .then()
                 .catch(() => {});
             return;
+        }
+
+        // 🛡️ [QUARENTENA ANTI-IA] Se esta conversa foi marcada como outra IA/bot recentemente,
+        // economiza 100% dos tokens e só destrava quando chegar sinal claro de humano real assumindo.
+        const quarantineReason = await getBotQuarantine(company_id, contactKey);
+        if (quarantineReason) {
+            if (looksLikeHumanTakeover(userMessage)) {
+                console.log(`   👤 [ANTI-IA GUARD] Sinal de humano real detectado em ${contactKey}. Encerrando quarentena (${quarantineReason}).`);
+                await clearBotQuarantine(company_id, contactKey);
+            } else {
+                console.log(`   🔇 [ANTI-IA QUARENTENA] Contato ${contactKey} em quarentena (${quarantineReason}). Ignorando com 0 tokens até humano real assumir.`);
+                supabase.from('messages')
+                    .update({ ai_processed: true, ai_error: 'BOT_DETECTED' })
+                    .eq('whatsapp_id', id)
+                    .eq('company_id', company_id)
+                    .then()
+                    .catch(() => {});
+                return;
+            }
         }
 
         // 🛡️ MODEL SELECTOR POR NÍVEL DO AGENTE (Custo × Benefício — Stable Nov/2026)
@@ -842,9 +974,10 @@ export const internalProcessAI = async (messageData) => {
             sessionShouldClose = true;
         }
 
-        // 🤖 [ANTI-BOT GUARD — CAMADA 2] Se o próprio Gemini identificou robô/URA/saudação automática/outra IA
+        // 🤖 [ANTI-BOT / ANTI-IA GUARD — CAMADA 3] Se o próprio Gemini identificou outra IA, gafe de IA ou robô
         if (finalReply && /\[NO_REPLY\]/i.test(finalReply)) {
-            console.log(`   🤖 [ANTI-BOT GUARD] IA decidiu [NO_REPLY] (robô/saudação automática detectada) para ${contactKey}. Aguardando humano real.`);
+            console.log(`   🤖 [ANTI-IA GUARD] IA decidiu [NO_REPLY] (outra IA/gafe/robô detectado) para ${contactKey}. Ativando quarentena 30min aguardando humano real.`);
+            await setBotQuarantine(company_id, contactKey, 'llm_no_reply_ai_detected');
             supabase.from('messages')
                 .update({ ai_processed: true, ai_error: 'NO_REPLY_DECISION' })
                 .eq('whatsapp_id', id)

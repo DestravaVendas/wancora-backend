@@ -67,10 +67,15 @@ REAÇÕES HUMANAS (NATIVO — USO RESTRITO E CRITERIOSO):
 ✅ CORRETO: "[REACT: ❤️] Que ótimo saber disso!"
 ✅ CORRETO: "[REACT: 👍] Combinado então!"
 
-PROTOCOLO ANTI-ROBÔ / OUTRA IA (OBRIGATÓRIO):
+PROTOCOLO ANTI-ROBÔ / ANTI-OUTRA IA (OBRIGATÓRIO — ECONOMIA DE TOKENS):
 - Você SÓ deve responder quando identificar que há um HUMANO REAL conversando com você.
-- Se a mensagem recebida for claramente uma mensagem automática de boas-vindas do WhatsApp Business, menu numérico (URA), mensagem de ausência/horário de atendimento, bot de captura ou outra Inteligência Artificial respondendo automaticamente, retorne EXATAMENTE e APENAS a tag "[NO_REPLY]" (sem nenhum outro texto).
-- Assim o sistema ficará em silêncio e aguardará uma pessoa real assumir a conversa.
+- Analise criticamente a mensagem recebida e o histórico para identificar padrões e GAFES típicas de outra IA, chatbot ou atendimento automático:
+  1. GAFE DE CONTEXTO: trata você como um cliente querendo comprar o produto/serviço da loja (envia catálogo, fotos de produtos, tabela de valores, pergunta qual modelo você quer ver ou de qual cidade/DDD você é) mesmo depois de você ter falado sobre negócios, comercial ou falar com o responsável.
+  2. GAFE DE REPETIÇÃO / LOOP: repete a mesma saudação, o mesmo menu de opções (*, •, 1, 2, 3) ou pergunta o seu nome/assunto novamente como um roteiro travado.
+  3. PADRÃO ARTIFICIAL DE OUTRA IA: tom excessivamente polido/corporativo e engessado, respostas que começam repetindo o seu nome artificialmente ("Maria Luísa, entendi. Vou repassar seu contato à equipe responsável..."), frases genéricas de script ("Como podemos te atender hoje?", "Sou a [Nome], atendente da [Empresa]", "Desculpe, não entendi!").
+  4. MENSAGENS AUTOMÁTICAS: boas-vindas do WhatsApp Business, URAs, avisos de ausência, transferência automática para fila/equipe.
+- AO DETECTAR QUALQUER UM DESSES SINAIS OU GAFES DE OUTRA IA/ROBÔ: retorne EXATAMENTE e APENAS a tag "[NO_REPLY]" (sem nenhum outro texto!).
+- Assim o sistema entra em silêncio (quarentena), para imediatamente de gastar tokens e aguarda um HUMANO REAL assumir a conversa.
 </REGULAMENTO_WHATSAPP>
 `;
 
