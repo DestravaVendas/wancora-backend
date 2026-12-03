@@ -18,6 +18,7 @@ import './services/scheduler/aiQueue.js'; // INICIALIZA O WORKER BULLMQ DA IA
 import { startAgendaWorker } from './workers/agendaWorker.js';
 import { startRetentionWorker } from './workers/retentionWorker.js';
 import { startRecoveryWatchdog } from './workers/recoveryWorker.js';
+import { startNudgeWorker } from './workers/nudgeWorker.js';
 import { startSupervisorWorker } from './workers/supervisorWorker.js';
 import { startOrchestratorWorker } from './workers/orchestratorWorker.js';
 import { startGuardianWorker } from './services/scheduler/guardianWorker.js'; // NOVO: Wancora Guardian
@@ -247,6 +248,7 @@ app.listen(PORT, '0.0.0.0', () => {
             startAgendaWorker();   
             startRetentionWorker(); 
             startRecoveryWatchdog(); // 🛡️ Anti-Vácuo: detecta e recupera mensagens perdidas
+            startNudgeWorker(); // 🔔 Reengajamento Inteligente (visualizou e ignorou / ritmo)
             startSupervisorWorker(); // 🤖 Relatórios de status via WhatsApp para o admin
             startGuardianWorker(); // 👁️ Wancora Guardian: Monitora Baileys e Gemini API
             startOrchestratorWorker(); // 🧠 IA Orquestradora & Supervisora de Campanhas
