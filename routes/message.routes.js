@@ -65,6 +65,7 @@ router.post("/send", validate(MessageSendSchema), async (req, res) => {
         }
         else if (payload.type === 'location' && location) displayContent = JSON.stringify(location);
         else if (payload.type === 'contact' && contact) displayContent = JSON.stringify(contact);
+        else if (payload.type === 'card' && card) displayContent = JSON.stringify(card);
         else if (payload.type === 'pix') displayContent = text;
 
         const { data: savedRow } = await supabase.from("messages").upsert({
