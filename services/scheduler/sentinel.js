@@ -24,6 +24,77 @@ const aiInstances = new Map();
 const delay = (ms) => new Promise(resolve => setTimeout(resolve, ms));
 const randomDelay = (min, max) => Math.floor(Math.random() * (max - min + 1) + min);
 
+/**
+ * 🤖 [ANTI-BOT GUARD — CAMADA 1]
+ * Detecta mensagens automáticas de WhatsApp Business, URAs/menus numéricos,
+ * mensagens de ausência e bots/outras IAs para evitar que nossa IA responda robôs.
+ * Retorna { isBot: boolean, reason: string | null }.
+ */
+export const detectAutomatedOrBotMessage = (text, isFirstUserTurn = false) => {
+    const raw = String(text || '').trim();
+    if (!raw) return { isBot: false, reason: null };
+    const lower = raw.toLowerCase();
+
+    // 1. Sinais explícitos de automação, URA, ausência ou outra IA (qualquer turno)
+    const explicitBotPatterns = [
+        /mensagem\s+autom[aá]tica/i,
+        /atendimento\s+autom[aá]tico/i,
+        /assistente\s+virtual/i,
+        /rob[oô]\s+de\s+atendimento/i,
+        /sou\s+(a|o)\s+(assistente|ia|intelig[eê]ncia\s+artificial|bot)\b/i,
+        /fora\s+do\s+hor[aá]rio\s+de\s+atendimento/i,
+        /estamos\s+ausentes?\b/i,
+        /nosso\s+hor[aá]rio\s+de\s+atendimento/i,
+        /em\s+instantes\s+(um|nossa)\s+(atendente|equipe)/i,
+        /aguarde\s+(um\s+momento|que\s+em\s+breve)/i,
+        /digite\s+(o\s+n[uú]mero|a\s+op[cç][aã]o|1\b)/i,
+        /escolha\s+uma\s+(das\s+)?op[cç][oõ]es/i,
+        /selecione\s+uma\s+op[cç][aã]o/i,
+        /para\s+falar\s+com\s+(um\s+)?(atendente|humano|consultor)/i,
+        /protocolo\s*(de\s+atendimento)?\s*[:#]\s*\d+/i,
+        /avalie\s+(nosso|o)\s+atendimento/i
+    ];
+    for (const rx of explicitBotPatterns) {
+        if (rx.test(raw)) {
+            return { isBot: true, reason: `explicit_bot_pattern:${rx.source.slice(0, 30)}` };
+        }
+    }
+
+    // 2. Menu numérico URA (2+ linhas no formato "1 - ...", "2) ...", "1️⃣ ...")
+    const menuLines = raw.split('\n').filter(line => /^\s*([1-9]\s*[-.)–]|[\u0031-\u0039]\uFE0F?\u20E3)\s+\S+/.test(line));
+    if (menuLines.length >= 2) {
+        return { isBot: true, reason: `ura_menu:${menuLines.length}_options` };
+    }
+
+    // 3. Saudações automáticas típicas de WhatsApp Business / CRM na 1ª resposta do contato
+    if (isFirstUserTurn) {
+        const autoGreetingPatterns = [
+            /seja\s+bem[- ]?vind[oa]\(?(a)?\)?\s+(à|ao|a)\b/i,
+            /obrigad[oa]\s+por\s+entrar\s+em\s+contato/i,
+            /agradecemos\s+(o\s+)?seu\s+contato/i,
+            /estamos\s+muito\s+felizes\s+com\s+sua\s+mensagem/i,
+            /serei\s+respons[aá]vel\s+pelo\s+seu\s+atendimento/i,
+            /como\s+podemos\s+(te\s+)?ajudar(\s+hoje)?\??/i,
+            /em\s+que\s+podemos\s+(te\s+)?ajudar/i,
+            /bem[- ]?vind[oa]\s+ao\s+atendimento/i
+        ];
+        let hits = 0;
+        for (const rx of autoGreetingPatterns) {
+            if (rx.test(raw)) hits++;
+        }
+        // Saudação automática clara (qualquer 1 padrão forte + mensagem institucional > 60 chars, ou 2+ padrões)
+        if (hits >= 2 || (hits >= 1 && raw.length >= 55)) {
+            return { isBot: true, reason: `business_auto_greeting:hits=${hits}` };
+        }
+        // Fluxo de bot de captura que dispara "Qual é seu nome?" logo após saudação automática
+        if (lower.includes('qual é seu nome') && (lower.includes('bem-vindo') || lower.includes('felizes com sua mensagem') || raw.length > 70)) {
+            return { isBot: true, reason: 'bot_name_capture_greeting' };
+        }
+    }
+
+    return { isBot: false, reason: null };
+};
+
 // ⏰ [TIME GUARDIAN PROTOCOL] — Horário Comercial Dinâmico
 // Bloqueia respostas da IA avaliando as configurações salvas do Supabase no flow_config.
 const isWithinBusinessHours = (agent) => {
@@ -464,6 +535,15 @@ export const internalProcessAI = async (messageData) => {
         }
 
 
+        // 🤖 [ANTI-BOT GUARD — CAMADA 1]
+        // Verifica antes de gastar cota do Gemini se a mensagem é saudação automática, URA ou robô.
+        const isFirstUserTurn = !recentTurns || recentTurns.filter(t => t.role === 'user').length === 0;
+        const botCheck = detectAutomatedOrBotMessage(userMessage, isFirstUserTurn);
+        if (botCheck.isBot) {
+            console.log(`   🤖 [ANTI-BOT GUARD] Mensagem automática/robô detectada (${botCheck.reason}) para ${contactKey}. IA em silêncio aguardando humano real.`);
+            return;
+        }
+
         // 🛡️ MODEL SELECTOR POR NÍVEL DO AGENTE (Custo × Benefício — Stable Nov/2026)
         // Prioridade: agent.model (se válido) > default por nível (junior/pleno/senior) > companyConfig.model
         const MODEL_BY_LEVEL = {
@@ -750,6 +830,12 @@ export const internalProcessAI = async (messageData) => {
         }
         if (FAREWELL_REGEX.test(String(userMessage || '').trim())) {
             sessionShouldClose = true;
+        }
+
+        // 🤖 [ANTI-BOT GUARD — CAMADA 2] Se o próprio Gemini identificou robô/URA/saudação automática/outra IA
+        if (finalReply && /\[NO_REPLY\]/i.test(finalReply)) {
+            console.log(`   🤖 [ANTI-BOT GUARD] IA decidiu [NO_REPLY] (robô/saudação automática detectada) para ${contactKey}. Aguardando humano real.`);
+            return;
         }
 
         // =========================================================================

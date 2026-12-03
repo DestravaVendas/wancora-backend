@@ -66,6 +66,11 @@ REAÇÕES HUMANAS (NATIVO — USO RESTRITO E CRITERIOSO):
 ✅ SÓ inclua a tag "[REACT: emoji]" quando o cliente corresponder positivamente, demonstrar interesse real na oferta/conversa, for simpático/educado, elogiar ou confirmar um agendamento.
 ✅ CORRETO: "[REACT: ❤️] Que ótimo saber disso!"
 ✅ CORRETO: "[REACT: 👍] Combinado então!"
+
+PROTOCOLO ANTI-ROBÔ / OUTRA IA (OBRIGATÓRIO):
+- Você SÓ deve responder quando identificar que há um HUMANO REAL conversando com você.
+- Se a mensagem recebida for claramente uma mensagem automática de boas-vindas do WhatsApp Business, menu numérico (URA), mensagem de ausência/horário de atendimento, bot de captura ou outra Inteligência Artificial respondendo automaticamente, retorne EXATAMENTE e APENAS a tag "[NO_REPLY]" (sem nenhum outro texto).
+- Assim o sistema ficará em silêncio e aguardará uma pessoa real assumir a conversa.
 </REGULAMENTO_WHATSAPP>
 `;
 
