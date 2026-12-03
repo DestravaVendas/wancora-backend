@@ -141,12 +141,17 @@ export const upsertContact = async (jid, companyId, incomingName = null, profile
 
         const nameClean = incomingName ? incomingName.toString().trim() : '';
         const hasValidName = nameClean.length > 0;
+        const isGroupJid = cleanJid.includes('@g.us');
         const isGeneric = isGenericName(incomingName, purePhone);
 
-        if (isFromBook && hasValidName) {
-            updateData.name = incomingName;
+        if (isGroupJid && hasValidName) {
+            // Para grupos e comunidades, o subject oficial sempre é gravado em name e push_name
+            updateData.name = nameClean;
+            updateData.push_name = nameClean;
+        } else if (isFromBook && hasValidName) {
+            updateData.name = nameClean;
         } else {
-             if (hasValidName && !isGeneric) updateData.push_name = incomingName;
+            if (hasValidName && !isGeneric) updateData.push_name = nameClean;
         }
         
         if (profilePicUrl) {

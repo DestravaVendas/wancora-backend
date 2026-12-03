@@ -55,12 +55,19 @@ router.post("/send", validate(MessageSendSchema), async (req, res) => {
 
         let displayContent = text || caption || `[${payload.type}]`;
         
-        if (payload.type === 'poll' && poll) displayContent = JSON.stringify(poll);
+        if (payload.type === 'poll' && poll) {
+            const rawSecret = sentMsg?.message?.messageContextInfo?.messageSecret;
+            const messageSecret = rawSecret ? Buffer.from(rawSecret).toString('base64') : undefined;
+            displayContent = JSON.stringify({
+                ...poll,
+                ...(messageSecret ? { messageSecret } : {})
+            });
+        }
         else if (payload.type === 'location' && location) displayContent = JSON.stringify(location);
         else if (payload.type === 'contact' && contact) displayContent = JSON.stringify(contact);
         else if (payload.type === 'pix') displayContent = text;
 
-        await supabase.from("messages").upsert({
+        const { data: savedRow } = await supabase.from("messages").upsert({
             company_id: companyId,
             lead_id: leadId,
             session_id: sessionId,
@@ -72,10 +79,12 @@ router.post("/send", validate(MessageSendSchema), async (req, res) => {
             media_url: url,
             status: "sent",
             created_at: new Date()
-        }, { onConflict: 'remote_jid, whatsapp_id' });
+        }, { onConflict: 'remote_jid, whatsapp_id' }).select('id').maybeSingle();
+
+        return res.json({ success: true, id: sentMsg?.key?.id, dbId: savedRow?.id || null });
     }
 
-    res.json({ success: true, id: sentMsg?.key?.id });
+    res.json({ success: true, id: sentMsg?.key?.id, dbId: null });
 
   } catch (error) {
     console.error("❌ Erro ao enviar mensagem:", error);

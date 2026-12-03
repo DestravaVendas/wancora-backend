@@ -116,11 +116,14 @@ export const handleMessage = async (msg, sock, companyId, sessionId, isRealtime 
 
         if (type === 'pollCreationMessage' || type === 'pollCreationMessageV3') {
             const poll = unwrapped.message[type];
+            const rawSecret = unwrapped.message?.messageContextInfo?.messageSecret || poll?.contextInfo?.messageSecret;
+            const messageSecret = rawSecret ? Buffer.from(rawSecret).toString('base64') : undefined;
             normalizedType = 'poll';
             normalizedContent = JSON.stringify({
                 name: poll?.name || 'Enquete',
                 options: (poll?.options || []).map(o => o.optionName),
-                selectableOptionsCount: poll?.selectableOptionsCount || 1
+                selectableOptionsCount: poll?.selectableOptionsCount || 1,
+                ...(messageSecret ? { messageSecret } : {})
             });
         } else if (type === 'locationMessage' || type === 'liveLocationMessage') {
             const loc = unwrapped.message[type];
@@ -271,8 +274,45 @@ export const handleMessage = async (msg, sock, companyId, sessionId, isRealtime 
     }
 };
 
+const STATUS_RANK = { sending: 0, sent: 1, delivered: 2, read: 3, played: 4 };
+const BAILEYS_STATUS_MAP = {
+    2: 'sent',      // SERVER_ACK
+    3: 'delivered', // DELIVERY_ACK (2 tracinhos cinza)
+    4: 'read',      // READ (2 tracinhos azuis)
+    5: 'played'     // PLAYED (áudio reproduzido azul)
+};
+
 export const handleMessageUpdate = async (updates, companyId) => {
     for (const update of updates) {
+        // 1. Atualização de Status (Entregue / Visualizado / Reproduzido) — Chats 1-a-1 no Baileys v7
+        const numStatus = update?.update?.status;
+        const msgId = update?.key?.id;
+        if (msgId && typeof numStatus === 'number' && BAILEYS_STATUS_MAP[numStatus]) {
+            const nextStatus = BAILEYS_STATUS_MAP[numStatus];
+            try {
+                const { data: current } = await supabase
+                    .from('messages')
+                    .select('id, status')
+                    .eq('whatsapp_id', msgId)
+                    .eq('company_id', companyId)
+                    .maybeSingle();
+
+                if (current && (STATUS_RANK[nextStatus] || 0) > (STATUS_RANK[current.status] || 0)) {
+                    const updateData = { status: nextStatus };
+                    if (nextStatus === 'delivered') updateData.delivered_at = new Date();
+                    else if (nextStatus === 'read' || nextStatus === 'played') updateData.read_at = new Date();
+
+                    await supabase
+                        .from('messages')
+                        .update(updateData)
+                        .eq('id', current.id);
+                }
+            } catch (e) {
+                console.error("Erro ao atualizar status da mensagem:", e.message);
+            }
+        }
+
+        // 2. Atualização de Votos de Enquete (pollUpdates)
         if (update.pollUpdates) {
             for (const pollUpdate of update.pollUpdates) {
                 const pollMsgId = pollUpdate.pollCreationMessageKey.id;

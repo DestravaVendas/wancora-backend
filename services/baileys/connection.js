@@ -16,7 +16,7 @@ import pino from 'pino';
 import crypto from 'crypto';
 import { Logger } from '../../utils/logger.js'; 
 import { resetHistoryState } from './handlers/historyHandler.js'; // Import Vital
-import { handleGroupsUpsert } from './handlers/groupHandler.js';
+import { handleGroupsUpsert, hydrateGroupProfilePics } from './handlers/groupHandler.js';
 
 const INSTANCE_ID = crypto.randomUUID(); // Único por processo/container (evita colisão PID 1 no Render/Docker)
 
@@ -30,6 +30,8 @@ const retries = new Map();
 // O Watchdog NUNCA deve tentar reviver uma sessão neste Set (Hard Rule §12.3).
 const bannedSessions = new Set();
 const sessionLocks = new Map(); // 🛡️ [LOCK] Heartbeats das travas
+const pairingCache = new Map(); // 🛡️ [PAIRING] Cache curto para evitar regeneração em loop (TTL 45s)
+const pairingInFlight = new Map(); // 🛡️ [PAIRING] Evita chamadas concorrentes duplicadas ao Baileys
 
 const BOOT_DELAY = 60000; // 60s para garantir que instâncias antigas do Render morram
 
@@ -304,7 +306,12 @@ export const startSession = async (sessionId, companyId) => {
                                     name: pollContent.name || 'Enquete',
                                     options: options,
                                     selectableOptionsCount: Number(pollContent.selectableOptionsCount) || 1
-                                }
+                                },
+                                ...(pollContent.messageSecret ? {
+                                    messageContextInfo: {
+                                        messageSecret: Buffer.from(pollContent.messageSecret, 'base64')
+                                    }
+                                } : {})
                             };
                         } catch (e) {}
                     } else {
@@ -392,6 +399,8 @@ export const startSession = async (sessionId, companyId) => {
                 console.log(`✅ [CONECTADO] Sessão ${sessionId} online!`);
                 retries.delete(sessionId);
                 bannedSessions.delete(sessionId); // Libera do bloqueio anti-ban após nova autenticação bem-sucedida
+                pairingCache.delete(sessionId);
+                pairingInFlight.delete(sessionId);
                 
                 const isBiz = await checkIsBusiness(sock);
                 
@@ -426,6 +435,8 @@ export const startSession = async (sessionId, companyId) => {
                         if (groupsList.length > 0) {
                             await handleGroupsUpsert(groupsList, companyId);
                             console.log(`👥 [GROUPS] ${groupsList.length} grupos/comunidades sincronizados para ${sessionId}.`);
+                            // Hidrata fotos de perfil dos grupos em background leve (não bloqueia Event Loop)
+                            hydrateGroupProfilePics(sock, groupsList, companyId, sessionId).catch(() => {});
                         }
                     } catch (e) {
                         Logger.warn('baileys', `Falha ao buscar grupos/comunidades no boot`, { error: e.message }, companyId);
@@ -464,19 +475,49 @@ const handleReconnect = (sessionId, companyId, extraDelay = 0) => {
     setTimeout(() => startSession(sessionId, companyId), delayMs);
 };
 
-export const generatePairingCode = async (sessionId, phone) => {
+export const generatePairingCode = async (sessionId, phone, force = false) => {
     const session = sessions.get(sessionId);
     if (!session || !session.sock) throw new Error("Sessão não iniciada. Ligue a instância primeiro.");
+
+    if (session.sock.authState?.creds?.registered) {
+        throw new Error("Esta instância já está autenticada.");
+    }
     
     // Baileys exige que o telefone venha limpo, apenas código do país + numero
-    let cleanPhone = String(phone).replace(/[^0-9]/g, '');
-    
-    try {
-        const code = await session.sock.requestPairingCode(cleanPhone);
-        return code;
-    } catch (e) {
-        throw new Error(`Erro Baileys ao solicitar código: ${e.message}`);
+    const cleanPhone = String(phone).replace(/[^0-9]/g, '');
+    if (cleanPhone.length < 10) {
+        throw new Error("Número de telefone inválido. Informe com DDI e DDD (ex: 5567993215133).");
     }
+
+    const now = Date.now();
+    const cached = pairingCache.get(sessionId);
+    if (!force && cached && cached.phone === cleanPhone && cached.expiresAt > now) {
+        return cached.code;
+    }
+
+    const inFlightKey = `${sessionId}:${cleanPhone}`;
+    if (pairingInFlight.has(inFlightKey)) {
+        return pairingInFlight.get(inFlightKey);
+    }
+
+    const requestPromise = (async () => {
+        try {
+            const code = await session.sock.requestPairingCode(cleanPhone);
+            pairingCache.set(sessionId, {
+                phone: cleanPhone,
+                code,
+                expiresAt: Date.now() + 45000 // 45s de proteção contra loops de polling
+            });
+            return code;
+        } catch (e) {
+            throw new Error(`Erro Baileys ao solicitar código: ${e.message}`);
+        } finally {
+            pairingInFlight.delete(inFlightKey);
+        }
+    })();
+
+    pairingInFlight.set(inFlightKey, requestPromise);
+    return requestPromise;
 };
 
 /**

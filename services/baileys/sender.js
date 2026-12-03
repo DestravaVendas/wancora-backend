@@ -738,67 +738,50 @@ export const sendMessage = async ({
                     }, sendOpts);
                     break;
 
-                case 'card':
+                case 'card': {
                     if (!card || !card.link) throw new Error("Card precisa de um link.");
                     
+                    // Envio 100% compatível com Meta (Android/iOS/Web): inclui o link real no texto
+                    // para o WhatsApp gerar Link Preview nativo sem risco de descarte silencioso de externalAdReply.
+                    const cardLines = [
+                        card.title ? `*${card.title.trim()}*` : null,
+                        card.description ? card.description.trim() : null,
+                        card.link.trim()
+                    ].filter(Boolean).join('\n\n');
+
                     let thumbBuffer = undefined;
                     if (card.thumbnailUrl) {
                         thumbBuffer = await generateThumbnail(card.thumbnailUrl);
                     }
 
+                    if (thumbBuffer) {
+                        // Se o usuário informou imagem customizada, envia imagem com legenda + link (entrega 100% garantida)
+                        sentMsg = await sock.sendMessage(jid, {
+                            image: thumbBuffer,
+                            caption: cardLines
+                        }, sendOpts);
+                    } else {
+                        sentMsg = await sock.sendMessage(jid, {
+                            text: cardLines
+                        }, sendOpts);
+                    }
+                    break;
+                }
+
+                case 'pix': {
+                    // Envio 100% confiável (nativeFlowMessage/cta_copy sofre descarte silencioso pela Meta em contas comuns).
+                    // Texto formatado nativo com a chave em monoespaçado garante 100% de entrega em Android/iOS/Web.
+                    const pixKey = String(url || '').trim();
+                    const pixHeader = caption ? `*${caption.trim()}*` : '*Pagamento via PIX*';
+                    const pixBody = content && !content.includes(pixKey)
+                        ? `${content.trim()}\n\n*Chave PIX:*\n\`\`\`${pixKey}\`\`\``
+                        : (content || `${pixHeader}\n\n*Chave PIX:*\n\`\`\`${pixKey}\`\`\``);
+
                     sentMsg = await sock.sendMessage(jid, {
-                        text: card.description ? `${card.title}\n\n${card.description}` : card.title,
-                        contextInfo: {
-                            externalAdReply: {
-                                title: card.title,
-                                body: card.description || "Clique para abrir",
-                                thumbnail: thumbBuffer,
-                                sourceUrl: card.link,
-                                mediaType: 1, 
-                                renderLargerThumbnail: true, 
-                                showAdAttribution: true 
-                            }
-                        }
+                        text: `💠 ${pixBody}`
                     }, sendOpts);
                     break;
-
-                case 'pix':
-                    // [NATIVO] Implementação de Botão PIX via nativeFlowMessage
-                    const pixPayload = {
-                        viewOnceMessage: {
-                            message: {
-                                interactiveMessage: {
-                                    header: {
-                                        title: caption || "Pagamento PIX",
-                                        hasMediaAttachment: false
-                                    },
-                                    body: {
-                                        text: content || "Clique no botão abaixo para copiar a chave PIX."
-                                    },
-                                    footer: {
-                                        text: "Wancora Pay"
-                                    },
-                                    nativeFlowMessage: {
-                                        buttons: [
-                                            {
-                                                name: "cta_copy",
-                                                buttonParamsJson: JSON.stringify({
-                                                    display_text: "Copiar Chave PIX",
-                                                    id: "pix_copy",
-                                                    copy_code: url // A chave PIX vem no campo 'url'
-                                                })
-                                            }
-                                        ]
-                                    }
-                                }
-                            }
-                        }
-                    };
-                    
-                    const message = generateWAMessageFromContent(jid, pixPayload, { userJid: sock.user.id, messageId: preMessageId });
-                    await sock.relayMessage(jid, message.message, { messageId: preMessageId });
-                    sentMsg = message;
-                    break;
+                }
 
                 default:
                     sentMsg = await sock.sendMessage(jid, { text: content || "" }, sendOpts);

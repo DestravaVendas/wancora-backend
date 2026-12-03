@@ -66,16 +66,21 @@ const processMirrorJob = async ({
     const sessionEntry = sessions.get(sessionId);
     const sock = sessionEntry?.sock;
 
+    // 🛡️ [FIX PUSHNAME] Quando fromMe === true, unwrapped.pushName é o nome do PRÓPRIO operador,
+    // jamais o nome do destinatário! Nunca sobrescrever push_name/lead do contato com o nome do operador.
+    const contactPushName = !fromMe ? pushName : null;
+
     // 1. Garantia de Contato (Agenda Visual — toda conversa nova entra visível no inbox)
     if (!isGroup) {
-        await upsertContact(jid, companyId, pushName, null, false, null, false, null, {
-            push_name: pushName,
+        await upsertContact(jid, companyId, contactPushName, null, false, null, false, null, {
             last_message_at: new Date(),
             ...(isRealtime ? { is_ignored: false } : {})
         });
     } else if (participantJid && !fromMe && pushName) {
-        await upsertContact(participantJid, companyId, null, null, false, null, false, null, {
-            push_name: pushName
+        // Participante de grupo: salva nome/push_name para exibir dentro do grupo,
+        // mas força last_message_at: null para JAMAIS poluir o Inbox privado!
+        await upsertContact(participantJid, companyId, pushName, null, false, null, false, null, {
+            last_message_at: null
         });
         if (isRealtime && fetchProfilePic && sock) {
             refreshContactInfo(sock, participantJid, companyId, pushName).catch(() => {});
@@ -87,9 +92,9 @@ const processMirrorJob = async ({
     if (!isGroup) {
         const myJid = sock ? normalizeJid(sock.user?.id) : null;
         if (isRealtime || createLead) {
-            await ensureLeadExists(jid, companyId, pushName, myJid);
+            await ensureLeadExists(jid, companyId, contactPushName, myJid);
             if ((isRealtime || fetchProfilePic) && sock) {
-                refreshContactInfo(sock, jid, companyId, pushName).catch(() => {});
+                refreshContactInfo(sock, jid, companyId, contactPushName).catch(() => {});
             }
         }
 

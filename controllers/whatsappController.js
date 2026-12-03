@@ -232,13 +232,28 @@ export const sendReaction = async (sessionId, companyId, remoteJid, msgId, react
         const session = sessions.get(sessionId);
         if (!session?.sock) throw new Error("Sessão desconectada.");
 
-        const { data: targetMsg } = await supabase
-            .from('messages')
-            .select('whatsapp_id, from_me')
-            .eq('id', msgId)
-            .eq('company_id', companyId)
-            .single();
+        const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(msgId || ''));
+        let targetMsg = null;
+        if (isUuid) {
+            const { data } = await supabase
+                .from('messages')
+                .select('id, whatsapp_id, from_me')
+                .eq('id', msgId)
+                .eq('company_id', companyId)
+                .maybeSingle();
+            targetMsg = data;
+        }
+        if (!targetMsg && msgId) {
+            const { data } = await supabase
+                .from('messages')
+                .select('id, whatsapp_id, from_me')
+                .eq('whatsapp_id', msgId)
+                .eq('company_id', companyId)
+                .maybeSingle();
+            targetMsg = data;
+        }
         if (!targetMsg) throw new Error("Mensagem alvo não encontrada.");
+        const resolvedDbId = targetMsg.id;
 
         // Se reaction for vazia, envia string vazia para remover
         const text = reaction || "";
@@ -247,6 +262,29 @@ export const sendReaction = async (sessionId, companyId, remoteJid, msgId, react
         await executeLocked(sessionId, async () => {
             await session.sock.sendMessage(normalizeJid(remoteJid), { react: { text: text, key: key } });
         });
+
+        // Atualização otimista no banco para refletir imediatamente no Frontend via Realtime
+        try {
+            const myJid = normalizeJid(session.sock.user?.id) || 'me';
+            const { data: current } = await supabase
+                .from('messages')
+                .select('reactions')
+                .eq('id', resolvedDbId)
+                .eq('company_id', companyId)
+                .maybeSingle();
+
+            let currentReactions = Array.isArray(current?.reactions) ? current.reactions : [];
+            currentReactions = currentReactions.filter(rx => rx.actor !== myJid);
+            if (text && text !== "") {
+                currentReactions.push({ text, actor: myJid, ts: Date.now() });
+            }
+            await supabase
+                .from('messages')
+                .update({ reactions: currentReactions })
+                .eq('id', resolvedDbId)
+                .eq('company_id', companyId);
+        } catch {}
+
         return { success: true };
     } catch (error) {
         console.error(`[Controller] Erro ao reagir:`, error);
