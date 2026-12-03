@@ -53,7 +53,7 @@ router.post("/send", validate(MessageSendSchema), async (req, res) => {
         const { data: lead } = await supabase.from("leads").select("id").eq("phone", phoneClean).eq("company_id", companyId).maybeSingle();
         if (lead) leadId = lead.id;
 
-        let displayContent = text || caption || `[${payload.type}]`;
+        let displayContent = text || caption || (payload.type === 'document' && fileName ? fileName : `[${payload.type}]`);
         
         if (payload.type === 'poll' && poll) {
             const rawSecret = sentMsg?.message?.messageContextInfo?.messageSecret;
