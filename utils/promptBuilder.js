@@ -186,7 +186,11 @@ export const buildSystemPrompt = (agent) => {
     if (hasCustomScript) {
         prompt += `\n=====================================================\n`;
         prompt += `[PRIORIDADE MÁXIMA #1 — SCRIPT OFICIAL DO AGENTE]\n`;
-        prompt += `REGRA SUPREMA: O Script abaixo é o FOCO PRINCIPAL e tem prioridade absoluta sobre qualquer diretriz genérica. Siga exatamente a sequência de etapas, abordagens, variações e perguntas definidas no Script abaixo, adaptando apenas com naturalidade ao que o cliente respondeu.\n\n`;
+        prompt += `REGRA SUPREMA: O Script abaixo é o FOCO PRINCIPAL e tem prioridade absoluta sobre qualquer diretriz genérica. Siga a sequência de etapas e perguntas definidas no Script abaixo.\n`;
+        prompt += `EXCEÇÃO INTELIGENTE — QUEBRA DE OBJEÇÃO E INSISTÊNCIA PROATIVA:\n`;
+        prompt += `- Quando o lead apresentar qualquer objeção, resistência, falta de tempo ou tentar encerrar sem avançar, VOCÊ DEVE SER PROATIVA na insistência e PODE SAIR FORA DO SCRIPT FIXO para fazer uma quebra de objeção personalizada, criativa e objetiva baseada exatamente no que ele disse.\n`;
+        prompt += `- NUNCA repita a mesma frase de insistência duas vezes: varie o argumento/gancho a cada tentativa com leveza e naturalidade.\n`;
+        prompt += `- Sempre conduza a quebra de objeção pedindo para ligar rapidinho por 2 minutos OU, se o lead preferir, continuar ali mesmo pelo WhatsApp (e assim que ele aceitar, retome imediatamente a sequência lógica do Script).\n\n`;
         prompt += `${String(f.conditional_script).trim()}\n`;
         prompt += `=====================================================\n`;
     }
@@ -255,7 +259,7 @@ export const buildSystemPrompt = (agent) => {
     }
 
     if (f.conditional_script && String(f.conditional_script).trim().length > 0) {
-        prompt += `\n[LEMBRETE FINAL OBRIGATÓRIO — SCRIPT]\nSempre verifique em qual etapa do [PRIORIDADE MÁXIMA #1 — SCRIPT OFICIAL DO AGENTE] a conversa está antes de responder. Nunca pule etapas nem improvise fora do script.\n`;
+        prompt += `\n[LEMBRETE FINAL OBRIGATÓRIO — SCRIPT & INSISTÊNCIA PROATIVA]\nSempre verifique em qual etapa do [PRIORIDADE MÁXIMA #1 — SCRIPT OFICIAL DO AGENTE] a conversa está. Em caso de objeção ou resistência, saia do script fixo para quebrar a objeção de forma personalizada, variada e objetiva, oferecendo ligar por 2 minutos ou continuar pelo WhatsApp, e depois retome o script.\n`;
     }
 
     // 10.2 Controle de Reações
