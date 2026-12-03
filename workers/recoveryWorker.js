@@ -1,51 +1,90 @@
 // =============================================================================
-// 🔄 RECOVERY WATCHDOG — Anti-Vácuo de Atendimento
+// 🔄 RECOVERY WATCHDOG — Anti-Vácuo de Conversas Recentes
 // =============================================================================
-// Roda a cada 5 minutos. Detecta mensagens que deveriam ter sido respondidas
-// pela IA mas não foram (ai_processed = false e ai_error IS NOT NULL OU
-// mensagem com mais de 3 min sem processamento).
-//
-// Ações:
-//   - < 15 min: re-enfileira o job de IA no BullMQ (com jobId idempotente)
-//   - >= 15 min: marca o lead com a tag 'FALHA_ATENDIMENTO' e loga em system_logs
+// Roda a cada 2 minutos E automaticamente 15s após qualquer reconexão do WhatsApp.
+// Identifica CONVERSAS RECENTES (últimas 3h) onde a última mensagem real é do
+// cliente (from_me = false) e ninguém (nem IA nem humano) respondeu depois.
 //
 // Hard Rules:
-//   - Ignora grupos (@g.us)
-//   - Ignora mensagens enviadas por nós (from_me = true)
-//   - Ignora leads com bot_status = 'off'
-//   - Usa jobId único para idempotência: nunca re-processa a mesma mensagem duas vezes
+//   - Ignora grupos (@g.us), newsletters (@newsletter) e broadcasts
+//   - Ignora conversas onde a última mensagem é nossa (from_me = true)
+//   - Aplica Anti-Bot Guard (detectAutomatedOrBotMessage) para NUNCA responder URAs/robôs
+//   - Respeita silêncio intencional (BOT_DETECTED, NO_REPLY_DECISION, HUMAN_PAUSED)
+//   - Respeita pausa humana (isAIPaused), bot_status ('off'/'paused') e whitelist_only
+//   - Deduplicação idempotente (Redis + RAM fallback): máx 2 tentativas por mensagem em 4h
 // =============================================================================
 
 import { createClient } from '@supabase/supabase-js';
 import { Logger } from '../utils/logger.js';
 import { aiQueue, enqueueAIAfterDebounce } from '../services/scheduler/aiQueue.js';
-import { internalProcessAI } from '../services/scheduler/sentinel.js';
+import { internalProcessAI, detectAutomatedOrBotMessage } from '../services/scheduler/sentinel.js';
 import { aiStateStore } from '../services/ai/aiStateStore.js';
+import getRedisClient from '../services/redisClient.js';
 
 const supabase = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_KEY, {
     auth: { persistSession: false }
 });
 
 // --- CONSTANTES DE TIMING ---
-const WATCHDOG_INTERVAL_MS  = 5  * 60 * 1000; // Roda a cada 5 minutos
-const REQUEUE_WINDOW_MIN_MS = 3  * 60 * 1000; // Mínimo: 3 min (respeita o debounce)
-const REQUEUE_WINDOW_MAX_MS = 15 * 60 * 1000; // Máximo para re-enfileirar: 15 min
-const FAILURE_LOOKBACK_MS   = 60 * 60 * 1000; // Janela de busca de falhas: 1 hora
+const FIRST_RUN_DELAY_MS           = 35 * 1000;          // 1ª varredura 35s após boot
+const WATCHDOG_INTERVAL_MS         = 2  * 60 * 1000;     // Roda a cada 2 minutos
+const MIN_UNANSWERED_AGE_MS        = 90 * 1000;          // Mínimo: 90s (respeita debounce em tempo real)
+const RECENT_CONVERSATION_WINDOW_MS = 3 * 60 * 60 * 1000; // Últimas 3 horas de conversas recentes
+const MAX_RECOVERY_ATTEMPTS        = 2;                  // Máximo de tentativas por mensagem
+const RECOVERY_TTL_SECONDS         = 4  * 60 * 60;       // TTL 4h na trava anti-loop
+
+const SKIP_AI_ERRORS = new Set([
+    'BOT_DETECTED',
+    'NO_REPLY_DECISION',
+    'HUMAN_PAUSED',
+    'FALHA_ATENDIMENTO_DEFINITIVA'
+]);
 
 const FAILURE_TAG = 'FALHA_ATENDIMENTO';
 
-// --- LÓGICA INTERNA ---
+// Fallback em RAM caso Redis não esteja pronto
+const memoryAttempts = new Map();
+let isRunningGlobal = false;
+
+const getAttemptCount = async (companyId, whatsappId) => {
+    const key = `ai:recovery:msg:${companyId}:${whatsappId}`;
+    const redis = getRedisClient();
+    if (redis && redis.status === 'ready') {
+        try {
+            const val = await redis.get(key);
+            return val ? parseInt(val, 10) : 0;
+        } catch {}
+    }
+    const entry = memoryAttempts.get(key);
+    if (!entry || entry.expiresAt < Date.now()) {
+        memoryAttempts.delete(key);
+        return 0;
+    }
+    return entry.count;
+};
+
+const incrementAttemptCount = async (companyId, whatsappId) => {
+    const key = `ai:recovery:msg:${companyId}:${whatsappId}`;
+    const redis = getRedisClient();
+    if (redis && redis.status === 'ready') {
+        try {
+            const next = await redis.incr(key);
+            if (next === 1) await redis.expire(key, RECOVERY_TTL_SECONDS);
+            return next;
+        } catch {}
+    }
+    const prev = await getAttemptCount(companyId, whatsappId);
+    const next = prev + 1;
+    memoryAttempts.set(key, { count: next, expiresAt: Date.now() + RECOVERY_TTL_SECONDS * 1000 });
+    return next;
+};
 
 /**
  * Re-enfileira uma mensagem no BullMQ (ou fallback direto se sem Redis).
- * O jobId é derivado do whatsapp_id para garantir idempotência absoluta.
+ * Resolve @lid para phone JID antes de disparar o Sentinel.
  */
 const requeueMessage = async (msg) => {
-    const jobId = `recovery:${msg.company_id}:${msg.whatsapp_id}`;
-
     try {
-        // 🛡️ [FIX BUG 2] Resolve @lid para phone JID antes de enfileirar.
-        // Sem isso, o Sentinel recebe '215001885323481@lid' e falha na busca do lead.
         let resolvedJid = msg.remote_jid;
         if (resolvedJid.includes('@lid')) {
             const { data: mapping } = await supabase
@@ -59,7 +98,6 @@ const requeueMessage = async (msg) => {
                 resolvedJid = mapping.phone_jid;
                 console.log(`🔗 [WATCHDOG] LID resolvido: ${msg.remote_jid} → ${resolvedJid}`);
             } else {
-                // Tenta via contacts.phone
                 const { data: contact } = await supabase
                     .from('contacts')
                     .select('phone')
@@ -78,24 +116,23 @@ const requeueMessage = async (msg) => {
         }
 
         const payload = {
-            whatsapp_id:  msg.whatsapp_id,
-            content:      msg.content,
-            remote_jid:   resolvedJid, // JID resolvido (nunca @lid)
-            company_id:   msg.company_id,
-            from_me:      false,
-            message_type: msg.message_type,
+            whatsapp_id:   msg.whatsapp_id,
+            content:       msg.content,
+            remote_jid:    resolvedJid,
+            company_id:    msg.company_id,
+            from_me:       false,
+            message_type:  msg.message_type,
             transcription: msg.transcription || null,
-            created_at:   msg.created_at,
-            session_id:   msg.session_id,
-            is_recovery:  true  // 🛡️ [FIX BUG 1] Bypassa o guard de 180s no sentinel
+            created_at:    msg.created_at,
+            session_id:    msg.session_id,
+            is_recovery:   true // Bypassa o guard de 180s no Sentinel (aceita até 4h)
         };
 
         if (aiQueue) {
             await enqueueAIAfterDebounce(payload);
-            console.log(`🔄 [WATCHDOG] Re-enfileirado no Debounce: ${msg.whatsapp_id} (${resolvedJid})`);
+            console.log(`🔄 [ANTI-VÁCUO] Conversa recuperada e enfileirada: ${resolvedJid} (msg ${msg.whatsapp_id})`);
         } else {
-            // Fallback: sem Redis, executa direto (raro em produção)
-            console.warn(`⚠️ [WATCHDOG] Sem Redis. Executando recovery de ${msg.whatsapp_id} na RAM.`);
+            console.warn(`⚠️ [ANTI-VÁCUO] Sem Redis. Executando recovery direto para ${resolvedJid}.`);
             await internalProcessAI(payload);
         }
     } catch (e) {
@@ -103,16 +140,13 @@ const requeueMessage = async (msg) => {
     }
 };
 
-
 /**
- * Marca o lead com a tag FALHA_ATENDIMENTO e registra em system_logs.
- * Usa array_append para não sobrescrever tags existentes.
+ * Marca o lead com a tag FALHA_ATENDIMENTO após esgotar as tentativas de recovery.
  */
 const markAsFailure = async (msg) => {
     try {
         const purePhone = msg.remote_jid.split('@')[0].replace(/\D/g, '');
 
-        // Busca o lead pelo telefone (com fallback DDI)
         let { data: lead } = await supabase.from('leads')
             .select('id, tags, name')
             .eq('company_id', msg.company_id)
@@ -129,148 +163,180 @@ const markAsFailure = async (msg) => {
             lead = fallback;
         }
 
-        if (!lead) {
-            console.warn(`⚠️ [WATCHDOG] Lead não encontrado para ${purePhone}. Pulando tag de falha.`);
-            return;
-        }
-
-        // Evita adicionar a tag duplicada
-        const currentTags = Array.isArray(lead.tags) ? lead.tags : [];
-        if (currentTags.includes(FAILURE_TAG)) return;
-
-        const updatedTags = [...currentTags, FAILURE_TAG];
-        await supabase.from('leads')
-            .update({ tags: updatedTags })
-            .eq('id', lead.id)
-            .eq('company_id', msg.company_id);
-
-        // Marca a mensagem como erro definitivo para não ser processada de novo
         await supabase.from('messages')
             .update({ ai_processed: true, ai_error: 'FALHA_ATENDIMENTO_DEFINITIVA' })
             .eq('whatsapp_id', msg.whatsapp_id)
             .eq('company_id', msg.company_id);
 
+        if (!lead) return;
+
+        const currentTags = Array.isArray(lead.tags) ? lead.tags : [];
+        if (currentTags.includes(FAILURE_TAG)) return;
+
+        await supabase.from('leads')
+            .update({ tags: [...currentTags, FAILURE_TAG] })
+            .eq('id', lead.id)
+            .eq('company_id', msg.company_id);
+
         Logger.warn('watchdog',
-            `[FALHA_ATENDIMENTO] Lead "${lead.name}" (${purePhone}) sem resposta há >15min.`,
+            `[FALHA_ATENDIMENTO] Lead "${lead.name}" (${purePhone}) sem resposta após ${MAX_RECOVERY_ATTEMPTS} tentativas de recovery.`,
             { lead_id: lead.id, msg_id: msg.whatsapp_id, jid: msg.remote_jid },
             msg.company_id
         );
-
-        console.warn(`🚨 [WATCHDOG] FALHA_ATENDIMENTO: Lead ${lead.name} (${purePhone}) marcado.`);
-
     } catch (e) {
         Logger.error('watchdog', `Erro ao marcar FALHA_ATENDIMENTO para ${msg.whatsapp_id}`, { error: e.message }, msg.company_id);
     }
 };
 
 /**
- * Varredura principal. Executada a cada WATCHDOG_INTERVAL_MS.
+ * Varredura principal de conversas recentes no vácuo.
+ * Se sessionFilter for passado, varre apenas aquela sessão/empresa (ex: pós-reconexão).
  */
-const runRecoveryCheck = async () => {
+export const runRecoveryCheck = async (sessionFilter = null) => {
+    if (!sessionFilter && isRunningGlobal) return;
+    if (!sessionFilter) isRunningGlobal = true;
+
     try {
-        const now = new Date();
+        const now = Date.now();
+        const windowStartIso = new Date(now - RECENT_CONVERSATION_WINDOW_MS).toISOString();
 
-        // Janela de recovery: mensagens entre 3 e 15 minutos atrás
-        const threeMinAgo    = new Date(now.getTime() - REQUEUE_WINDOW_MIN_MS).toISOString();
-        const fifteenMinAgo  = new Date(now.getTime() - REQUEUE_WINDOW_MAX_MS).toISOString();
-        const oneHourAgo     = new Date(now.getTime() - FAILURE_LOOKBACK_MS).toISOString();
-
-        // --- QUERY 1: Mensagens para RE-ENFILEIRAR (3 a 15 min atrás, com erro explícito OU processadas = false) ---
-        const { data: pendingMessages, error: pendingError } = await supabase
+        // Busca mensagens recentes (enviadas E recebidas) das últimas 3h para saber com 100%
+        // de precisão qual foi a ÚLTIMA mensagem real de cada conversa individual.
+        let query = supabase
             .from('messages')
-            .select('whatsapp_id, company_id, remote_jid, content, message_type, transcription, session_id, created_at, ai_error, leads(bot_status)')
-            .eq('from_me', false)
-            .or('ai_processed.eq.false,ai_processed.is.null')
-            .not('remote_jid', 'like', '%@g.us')        // Ignora grupos
-            .not('remote_jid', 'like', '%@newsletter')  // Ignora newsletters
-            .lte('created_at', threeMinAgo)              // Mais de 3 min (fora do debounce)
-            .gte('created_at', fifteenMinAgo)            // Menos de 15 min (ainda recuperável)
-            .eq('is_deleted', false);
-
-        if (pendingError) {
-            Logger.error('watchdog', 'Erro na query de mensagens pendentes', { error: pendingError.message });
-        } else if (pendingMessages && pendingMessages.length > 0) {
-            const filteredPending = pendingMessages.filter(msg => {
-                const leadData = Array.isArray(msg.leads) ? msg.leads[0] : msg.leads;
-                return !leadData || (leadData.bot_status !== 'off' && leadData.bot_status !== 'paused');
-            });
-
-            if (filteredPending.length > 0) {
-                console.log(`🔄 [WATCHDOG] ${filteredPending.length} de ${pendingMessages.length} mensagem(ns) pendente(s) válidas detectadas. Re-enfileirando...`);
-                for (const msg of filteredPending) {
-                    const [pauseState, companyAICfg] = await Promise.all([
-                        aiStateStore.isAIPaused(msg.company_id, msg.remote_jid),
-                        aiStateStore.getCompanyAIConfig(msg.company_id)
-                    ]);
-                    if (pauseState.paused) continue;
-                    if ((companyAICfg?.aiConfig?.listening_mode || 'open') === 'whitelist_only') {
-                        const authPass = await aiStateStore.getLeadAuthorization(msg.company_id, msg.remote_jid);
-                        if (!authPass?.authorized) continue;
-                    }
-                    await requeueMessage(msg);
-                }
-            }
-        }
-
-        // --- QUERY 2: Mensagens para FALHA_ATENDIMENTO (> 15 min, ainda com ai_processed = false) ---
-        const { data: failedMessages, error: failedError } = await supabase
-            .from('messages')
-            .select('whatsapp_id, company_id, remote_jid, content, message_type, session_id, created_at, leads(bot_status)')
-            .eq('from_me', false)
-            .or('ai_processed.eq.false,ai_processed.is.null')
+            .select('whatsapp_id, company_id, session_id, remote_jid, from_me, content, message_type, transcription, created_at, ai_processed, ai_error, leads(bot_status)')
+            .gte('created_at', windowStartIso)
             .not('remote_jid', 'like', '%@g.us')
             .not('remote_jid', 'like', '%@newsletter')
-            .lt('created_at', fifteenMinAgo)   // Mais de 15 min (passou da janela de recovery)
-            .gte('created_at', oneHourAgo)     // Mas dentro da última hora (evita query enorme)
-            .eq('is_deleted', false);
+            .not('remote_jid', 'like', '%@broadcast')
+            .neq('remote_jid', 'status@broadcast')
+            .eq('is_deleted', false)
+            .order('created_at', { ascending: false })
+            .limit(400);
 
-        if (failedError) {
-            Logger.error('watchdog', 'Erro na query de mensagens com falha', { error: failedError.message });
-        } else if (failedMessages && failedMessages.length > 0) {
-            const filteredFailed = failedMessages.filter(msg => {
-                const leadData = Array.isArray(msg.leads) ? msg.leads[0] : msg.leads;
-                return !leadData || (leadData.bot_status !== 'off' && leadData.bot_status !== 'paused');
-            });
+        if (sessionFilter?.companyId) {
+            query = query.eq('company_id', sessionFilter.companyId);
+        }
+        if (sessionFilter?.sessionId) {
+            query = query.eq('session_id', sessionFilter.sessionId);
+        }
 
-            if (filteredFailed.length > 0) {
-                console.log(`🚨 [WATCHDOG] ${filteredFailed.length} de ${failedMessages.length} mensagem(ns) com falha de atendimento detectadas (>15min).`);
-                for (const msg of filteredFailed) {
-                    const [pauseState, companyAICfg] = await Promise.all([
-                        aiStateStore.isAIPaused(msg.company_id, msg.remote_jid),
-                        aiStateStore.getCompanyAIConfig(msg.company_id)
-                    ]);
-                    if (pauseState.paused) continue;
-                    if ((companyAICfg?.aiConfig?.listening_mode || 'open') === 'whitelist_only') {
-                        const authPass = await aiStateStore.getLeadAuthorization(msg.company_id, msg.remote_jid);
-                        if (!authPass?.authorized) continue;
-                    }
-                    await markAsFailure(msg);
-                }
+        const { data: recentMsgs, error } = await query;
+        if (error) {
+            Logger.error('watchdog', 'Erro ao consultar conversas recentes no Anti-Vácuo', { error: error.message });
+            return;
+        }
+        if (!recentMsgs || recentMsgs.length === 0) return;
+
+        // Agrupa por (company_id, remote_jid): como vem ordenado DESC, o 1º item é a última mensagem da conversa
+        const latestByChat = new Map();
+        const userTurnCountByChat = new Map();
+
+        for (const msg of recentMsgs) {
+            const chatKey = `${msg.company_id}:${msg.remote_jid}`;
+            if (!latestByChat.has(chatKey)) {
+                latestByChat.set(chatKey, msg);
+            }
+            if (msg.from_me === false) {
+                userTurnCountByChat.set(chatKey, (userTurnCountByChat.get(chatKey) || 0) + 1);
             }
         }
 
-        if (!pendingMessages?.length && !failedMessages?.length) {
-            // Silenciado conforme pedido do usuário para não poluir os logs do Render
-            // console.log(`✅ [WATCHDOG] Varredura concluída. Nenhuma mensagem perdida detectada.`);
-            return;
+        const candidates = [];
+        for (const [chatKey, latest] of latestByChat.entries()) {
+            // 1. Se a última mensagem da conversa é NOSSA (IA ou humano), não está no vácuo
+            if (latest.from_me !== false) continue;
+
+            // 2. Ignora mensagens com menos de 90s (debounce em tempo real ainda pode estar rodando)
+            const msgAgeMs = now - new Date(latest.created_at).getTime();
+            if (msgAgeMs < MIN_UNANSWERED_AGE_MS) continue;
+
+            // 3. Ignora silêncios intencionais já decididos pelo Sentinel
+            if (latest.ai_error && SKIP_AI_ERRORS.has(latest.ai_error)) continue;
+
+            // 4. Ignora mensagens sem texto/transcrição (ex: protocolo/reação vazia)
+            const effectiveText = (latest.transcription || latest.content || '').trim();
+            if (!effectiveText) continue;
+
+            // 5. Ignora leads com bot desligado/pausado no CRM
+            const leadData = Array.isArray(latest.leads) ? latest.leads[0] : latest.leads;
+            if (leadData && (leadData.bot_status === 'off' || leadData.bot_status === 'paused')) continue;
+
+            candidates.push({
+                msg: latest,
+                text: effectiveText,
+                isFirstUserTurn: (userTurnCountByChat.get(chatKey) || 1) <= 1
+            });
         }
 
+        if (candidates.length === 0) return;
+
+        let recoveredCount = 0;
+
+        for (const { msg, text, isFirstUserTurn } of candidates) {
+            // 6. Anti-Bot Guard: NUNCA responder URAs, robôs ou saudações automáticas de WhatsApp Business
+            const botCheck = detectAutomatedOrBotMessage(text, isFirstUserTurn);
+            if (botCheck.isBot) {
+                await supabase.from('messages')
+                    .update({ ai_processed: true, ai_error: 'BOT_DETECTED' })
+                    .eq('whatsapp_id', msg.whatsapp_id)
+                    .eq('company_id', msg.company_id);
+                continue;
+            }
+
+            // 7. Checa pausa humana em tempo real + configuração de escuta da empresa
+            const [pauseState, companyAICfg] = await Promise.all([
+                aiStateStore.isAIPaused(msg.company_id, msg.remote_jid),
+                aiStateStore.getCompanyAIConfig(msg.company_id)
+            ]);
+            if (pauseState.paused) continue;
+
+            const listeningMode = companyAICfg?.aiConfig?.listening_mode || 'open';
+            if (listeningMode === 'whitelist_only') {
+                const authPass = await aiStateStore.getLeadAuthorization(msg.company_id, msg.remote_jid);
+                if (!authPass?.authorized) continue;
+            }
+
+            // 8. Trava idempotente anti-loop (máx 2 tentativas por mensagem)
+            const attempts = await getAttemptCount(msg.company_id, msg.whatsapp_id);
+            if (attempts >= MAX_RECOVERY_ATTEMPTS) {
+                await markAsFailure(msg);
+                continue;
+            }
+
+            await incrementAttemptCount(msg.company_id, msg.whatsapp_id);
+            await requeueMessage(msg);
+            recoveredCount++;
+        }
+
+        if (recoveredCount > 0) {
+            const scope = sessionFilter?.sessionId ? `sessão ${sessionFilter.sessionId}` : 'global';
+            console.log(`🛡️ [ANTI-VÁCUO] Varredura (${scope}) recuperou ${recoveredCount} conversa(s) recente(s) sem resposta.`);
+        }
     } catch (e) {
         Logger.error('watchdog', 'Erro geral no Recovery Watchdog', { error: e.message });
+    } finally {
+        if (!sessionFilter) isRunningGlobal = false;
     }
 };
 
 /**
- * Inicializa o Recovery Watchdog.
- * Aguarda 2 minutos antes da primeira varredura para dar tempo ao boot das sessões.
+ * Dispara uma varredura imediata de anti-vácuo para uma sessão específica
+ * (chamado automaticamente 15s após o WhatsApp reconectar).
+ */
+export const triggerSessionRecovery = async (sessionId, companyId) => {
+    console.log(`🔄 [ANTI-VÁCUO] Verificando conversas recentes sem resposta após reconexão de ${sessionId}...`);
+    await runRecoveryCheck({ sessionId, companyId });
+};
+
+/**
+ * Inicializa o Recovery Watchdog periódico.
  */
 export const startRecoveryWatchdog = () => {
-    console.log(`🛡️  [WATCHDOG] Recovery Watchdog iniciado. Primeira varredura em 2 minutos...`);
+    console.log(`🛡️  [WATCHDOG] Anti-Vácuo iniciado (1ª varredura em 35s, ciclo a cada 2 min, janela 3h).`);
 
-    // Primeira execução com 2 min de delay (aguarda sessões subirem)
     setTimeout(() => {
         runRecoveryCheck();
-        // Loop periódico a cada 5 minutos
-        setInterval(runRecoveryCheck, WATCHDOG_INTERVAL_MS);
-    }, 2 * 60 * 1000);
+        setInterval(() => runRecoveryCheck(), WATCHDOG_INTERVAL_MS);
+    }, FIRST_RUN_DELAY_MS);
 };

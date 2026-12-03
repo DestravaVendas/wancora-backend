@@ -180,27 +180,50 @@ app.use(errorHandler);
  * 🔄 AUTO-RECONNECT
  */
 const restoreSessions = async () => {
-    // 🛡️ [FIX MÁXIMO] Aguarda 60s para garantir que o Render destrói o servidor antigo. 
-    // Isto IMPEDE o erro 440 Conflict e o Bad MAC!
-    console.log("⏳ [BOOT] Aguardando 60s para estabilização de containers pós-deploy...");
-    await new Promise(r => setTimeout(r, 60000));
+    // 🛡️ Aguarda 12s para garantir que o shutdownAllSessions do container antigo encerrou no Render
+    // (evita erro 440 Conflict sem deixar o WhatsApp 1 minuto inteiro offline pós-deploy)
+    console.log("⏳ [BOOT] Aguardando 12s para estabilização de containers pós-deploy...");
+    await new Promise(r => setTimeout(r, 12000));
 
     Logger.info('backend', 'Booting system: Restoring sessions...');
     try {
         const { data: instances, error } = await supabase
             .from('instances')
-            .select('session_id, company_id')
-            .in('status', ['connected', 'connecting']);
+            .select('session_id, company_id, status')
+            .in('status', ['connected', 'connecting', 'disconnected']);
 
         if (error) throw error;
 
         if (instances && instances.length > 0) {
-            for (const [index, instance] of instances.entries()) {
+            const toRestore = [];
+
+            for (const inst of instances) {
+                if (inst.status === 'connected' || inst.status === 'connecting') {
+                    toRestore.push(inst);
+                    continue;
+                }
+
+                // Para sessões 'disconnected', só restaura se ainda houver credenciais registradas válidas
+                // (se sofreu logout 401/403 ou desconexão manual, deleteSessionData já removeu o creds)
+                const { data: credsRow } = await supabase
+                    .from('baileys_auth_state')
+                    .select('payload')
+                    .eq('session_id', inst.session_id)
+                    .eq('data_type', 'creds')
+                    .maybeSingle();
+
+                if (credsRow?.payload?.registered === true) {
+                    console.log(`♻️ [BOOT] Sessão ${inst.session_id} estava 'disconnected' mas possui credenciais válidas. Restaurando...`);
+                    toRestore.push(inst);
+                }
+            }
+
+            for (const [index, instance] of toRestore.entries()) {
                 setTimeout(() => {
                     startSession(instance.session_id, instance.company_id)
                         .then(() => Logger.info('baileys', `Sessão restaurada: ${instance.session_id}`, {}, instance.company_id))
                         .catch(err => Logger.error('baileys', `Falha ao restaurar sessão: ${instance.session_id}`, { error: err.message }, instance.company_id));
-                }, index * 2500); 
+                }, index * 2500);
             }
         }
     } catch (e) {

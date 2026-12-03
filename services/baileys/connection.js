@@ -17,6 +17,7 @@ import crypto from 'crypto';
 import { Logger } from '../../utils/logger.js'; 
 import { resetHistoryState } from './handlers/historyHandler.js'; // Import Vital
 import { handleGroupsUpsert, hydrateGroupProfilePics } from './handlers/groupHandler.js';
+import { triggerSessionRecovery } from '../../workers/recoveryWorker.js';
 
 const INSTANCE_ID = crypto.randomUUID(); // Único por processo/container (evita colisão PID 1 no Render/Docker)
 
@@ -33,7 +34,7 @@ const sessionLocks = new Map(); // 🛡️ [LOCK] Heartbeats das travas
 const pairingCache = new Map(); // 🛡️ [PAIRING] Cache curto para evitar regeneração em loop (TTL 45s)
 const pairingInFlight = new Map(); // 🛡️ [PAIRING] Evita chamadas concorrentes duplicadas ao Baileys
 
-const BOOT_DELAY = 60000; // 60s para garantir que instâncias antigas do Render morram
+const BOOT_DELAY = 12000; // 12s para garantir que instâncias antigas do Render encerrem via SIGTERM
 
 const logger = pino({ level: 'fatal' });
 
@@ -145,64 +146,91 @@ export const killSession = async (sessionId, { keepLock = false } = {}) => {
     }
 };
 
-// [NOVO] Monitoramento de Performance e Watchdog de Sessões
+// [NOVO] Monitoramento de Performance e Watchdog de Sessões (Auto-Reconexão Resiliente)
 setInterval(async () => {
     const activeSessions = sessions.size;
     const redis = getRedisClient();
     const redisStatus = redis ? redis.status : 'not_configured';
-    
-    // Silenciado conforme pedido do usuário para não poluir os logs do Render
-    // console.log(`📊 [WATCHDOG] Sessões em Memória: ${activeSessions} | Redis: ${redisStatus}`);
 
     try {
-        // Busca sessões que deveriam estar conectadas no banco
+        // Busca sessões para monitorar quedas, zumbis e reconexões pendentes
         const { data: dbSessions } = await supabase
             .from('instances')
             .select('session_id, company_id, status, updated_at')
-            .in('status', ['connected', 'connecting', 'qrcode']);
+            .in('status', ['connected', 'connecting', 'qrcode', 'disconnected']);
 
         if (dbSessions) {
             const now = Date.now();
             for (const dbSess of dbSessions) {
                 const inMemory = sessions.get(dbSess.session_id);
-                
+                const lastUpdate = new Date(dbSess.updated_at).getTime();
+
+                // 🔴 [BLOQUEIO ANTI-BAN] Sessões banidas (401/403 - loggedOut) NUNCA são restauradas (Hard Rule §12.3)
+                if (bannedSessions.has(dbSess.session_id)) {
+                    continue;
+                }
+
                 // 1. ZUMBI: Está no banco como conectado mas não está na memória do Node
-                // 🔴 [BLOQUEIO ANTI-BAN] Sessões banidas (401/403) NUNCA são restauradas (Hard Rule §12.3)
                 if (!inMemory && dbSess.status === 'connected') {
-                    if (bannedSessions.has(dbSess.session_id)) {
-                        console.warn(`🚫 [WATCHDOG] Sessão ${dbSess.session_id} está banida (logout). Ignorando restauração para proteger o IP.`);
-                    } else {
+                    if (!retries.has(dbSess.session_id)) {
                         console.warn(`🧟 [WATCHDOG] Detectada Sessão Zumbi: ${dbSess.session_id}. Restaurando...`);
                         startSession(dbSess.session_id, dbSess.company_id).catch(() => {});
                     }
-                } 
-                
-                // 2. TRAVADA: Está em 'connecting' ou 'qrcode' há mais de 10 minutos sem atualização
-                const lastUpdate = new Date(dbSess.updated_at).getTime();
-                if (['connecting', 'qrcode'].includes(dbSess.status) && (now - lastUpdate > 600000)) {
+                    continue;
+                }
+
+                // 2. SOCKET MORTO EM MEMÓRIA: Está no Map mas WebSocket fechou silenciosamente sem evento close
+                if (inMemory && dbSess.status === 'connected' && inMemory.sock?.ws && inMemory.sock.ws.isOpen === false && !inMemory.sock.ws.isConnecting) {
+                    if (!retries.has(dbSess.session_id)) {
+                        console.warn(`🔌 [WATCHDOG] Socket morto detectado em memória para ${dbSess.session_id}. Reconectando...`);
+                        await killSession(dbSess.session_id);
+                        startSession(dbSess.session_id, dbSess.company_id).catch(() => {});
+                    }
+                    continue;
+                }
+
+                // 3. TRAVADA: 'connecting' > 4 min ou 'qrcode' > 10 min sem atualização
+                const stuckThresholdMs = dbSess.status === 'connecting' ? 240000 : 600000;
+                if (['connecting', 'qrcode'].includes(dbSess.status) && (now - lastUpdate > stuckThresholdMs)) {
                     console.warn(`⏳ [WATCHDOG] Sessão ${dbSess.session_id} travada em '${dbSess.status}'. Forçando reinício.`);
                     await killSession(dbSess.session_id);
                     startSession(dbSess.session_id, dbSess.company_id).catch(() => {});
+                    continue;
                 }
 
-                // 3. DESINCRONIZADO: Está na memória mas no banco diz que está desconectado (raro)
-                if (inMemory && dbSess.status === 'disconnected') {
-                     console.warn(`⚠️ [WATCHDOG] Sessão ${dbSess.session_id} ativa em memória mas 'disconnected' no banco. Sincronizando...`);
-                     updateInstanceStatus(dbSess.session_id, dbSess.company_id, { status: 'connected' }).catch(() => {});
+                // 4. DESCONECTADA RECUPERÁVEL: Caiu por rede/timeout (>90s atrás) mas ainda tem credenciais válidas (NÃO é 401/403)
+                if (!inMemory && dbSess.status === 'disconnected' && !retries.has(dbSess.session_id) && (now - lastUpdate > 90000)) {
+                    const { data: credsRow } = await supabase
+                        .from('baileys_auth_state')
+                        .select('payload')
+                        .eq('session_id', dbSess.session_id)
+                        .eq('data_type', 'creds')
+                        .maybeSingle();
+
+                    if (credsRow?.payload?.registered === true) {
+                        console.warn(`♻️ [WATCHDOG] Sessão ${dbSess.session_id} caiu mas ainda possui credenciais válidas. Tentando reconexão automática...`);
+                        startSession(dbSess.session_id, dbSess.company_id).catch(() => {});
+                    }
+                    continue;
+                }
+
+                // 5. DESINCRONIZADO: Está ativa e aberta na memória mas no banco diz que está desconectado
+                if (inMemory && inMemory.sock?.ws?.isOpen && dbSess.status === 'disconnected') {
+                    console.warn(`⚠️ [WATCHDOG] Sessão ${dbSess.session_id} ativa em memória mas 'disconnected' no banco. Sincronizando...`);
+                    updateInstanceStatus(dbSess.session_id, dbSess.company_id, { status: 'connected' }).catch(() => {});
                 }
             }
         }
     } catch (e) {
-        console.error(`❌ [WATCHDOG] Erro ao verificar sessões zumbis:`, e.message);
+        console.error(`❌ [WATCHDOG] Erro ao verificar sessões:`, e.message);
     }
-    
+
     if (activeSessions > 0) {
-        // Alerta de performance se Redis estiver offline com carga
         if (activeSessions > 15 && redisStatus !== 'ready') {
             Logger.warn('baileys', `Carga alta (${activeSessions} sessões) sem Redis! Risco de instabilidade.`, { redisStatus });
         }
     }
-}, 60000 * 2); // A cada 2 minutos
+}, 45000); // A cada 45 segundos
 
 export const startSession = async (sessionId, companyId) => {
     const existing = sessions.get(sessionId);
@@ -474,6 +502,12 @@ export const startSession = async (sessionId, companyId) => {
                 setTimeout(() => runGroupsFullSync('PASS-2', false), 25000);
 
                 setTimeout(() => subscribeToRecentChats(sock, companyId), 8000);
+
+                // 🛡️ [ANTI-VÁCUO PÓS-RECONEXÃO] Varre conversas recentes sem resposta 15s após conectar
+                // Garante que nenhum lead que mandou mensagem enquanto o WhatsApp caiu fique no vácuo
+                setTimeout(() => {
+                    triggerSessionRecovery(sessionId, companyId).catch(() => {});
+                }, 15000);
             }
         });
 

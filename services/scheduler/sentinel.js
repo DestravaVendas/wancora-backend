@@ -333,9 +333,8 @@ export const internalProcessAI = async (messageData) => {
     const msgTime = new Date(created_at).getTime();
     const msgAgeSeconds = (Date.now() - msgTime) / 1000;
     // 🛡️ [FIX BUG 1] O guard de 180s bloqueava TODOS os jobs do Recovery Watchdog.
-    // Jobs marcados com is_recovery=true já aguardaram 3-15min — bypass obrigatório.
-    // Limite ampliado para 1h para conversas reais que podem demorar (ex: histórico recente).
-    const maxAgeSeconds = messageData.is_recovery ? (60 * 60) : 180; // 1h para recovery, 3min para realtime
+    // Jobs marcados com is_recovery=true podem recuperar conversas recentes de até 4h no vácuo.
+    const maxAgeSeconds = messageData.is_recovery ? (4 * 60 * 60) : 180; // 4h para recovery, 3min para realtime
     if (msgAgeSeconds > maxAgeSeconds) {
         if (!messageData.is_recovery) {
             console.log(`   ❌ Bloqueio: Mensagem muito antiga (${Math.round(msgAgeSeconds)}s > ${maxAgeSeconds}s).`);
@@ -541,6 +540,12 @@ export const internalProcessAI = async (messageData) => {
         const botCheck = detectAutomatedOrBotMessage(userMessage, isFirstUserTurn);
         if (botCheck.isBot) {
             console.log(`   🤖 [ANTI-BOT GUARD] Mensagem automática/robô detectada (${botCheck.reason}) para ${contactKey}. IA em silêncio aguardando humano real.`);
+            supabase.from('messages')
+                .update({ ai_processed: true, ai_error: 'BOT_DETECTED' })
+                .eq('whatsapp_id', id)
+                .eq('company_id', company_id)
+                .then()
+                .catch(() => {});
             return;
         }
 
@@ -835,6 +840,12 @@ export const internalProcessAI = async (messageData) => {
         // 🤖 [ANTI-BOT GUARD — CAMADA 2] Se o próprio Gemini identificou robô/URA/saudação automática/outra IA
         if (finalReply && /\[NO_REPLY\]/i.test(finalReply)) {
             console.log(`   🤖 [ANTI-BOT GUARD] IA decidiu [NO_REPLY] (robô/saudação automática detectada) para ${contactKey}. Aguardando humano real.`);
+            supabase.from('messages')
+                .update({ ai_processed: true, ai_error: 'NO_REPLY_DECISION' })
+                .eq('whatsapp_id', id)
+                .eq('company_id', company_id)
+                .then()
+                .catch(() => {});
             return;
         }
 
