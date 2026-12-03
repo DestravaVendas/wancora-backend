@@ -342,14 +342,19 @@ export const internalProcessAI = async (messageData) => {
         }
     }
 
-    const lockKey = `${company_id}:${msgSessionId}:${remote_jid}:${id}`;
+    // 🛡️ [LOCK POR CONTATO] Impede processamento paralelo duplicado para o mesmo cliente
+    // (ex: quando o lead manda 2 mensagens em sequência durante a digitação da IA)
+    const rawDigitsForLock = String(remote_jid || '').split('@')[0].replace(/\D/g, '');
+    const canonicalLockPhone = (rawDigitsForLock.startsWith('55') && rawDigitsForLock.length === 13 && rawDigitsForLock[4] === '9')
+        ? rawDigitsForLock.slice(0, 4) + rawDigitsForLock.slice(5)
+        : rawDigitsForLock;
+    const lockKey = `${company_id}:${msgSessionId}:${canonicalLockPhone || remote_jid}`;
     if (processingLock.has(lockKey)) {
-        console.log("   ❌ Bloqueio: Em processamento.");
+        console.log(`   ❌ Bloqueio: Conversa ${canonicalLockPhone || remote_jid} já em processamento simultâneo.`);
         return;
     }
     processingLock.add(lockKey);
-    // 🛡️ Aumentamos a tranca para 60s, pois agora a IA vai "demorar" muito tempo agindo como humano
-    setTimeout(() => processingLock.delete(lockKey), 60000);
+    const lockTimer = setTimeout(() => processingLock.delete(lockKey), 120000);
 
     let searchPhone = remote_jid.split('@')[0].replace(/\D/g, '');
     
@@ -864,11 +869,30 @@ export const internalProcessAI = async (messageData) => {
             const sessionId = msgSessionId || await getSessionId(company_id);
 
             if (sessionId) {
-                // 🛡️ Re-checa pausa humana antes de interagir (humano pode ter respondido enquanto Gemini pensava)
+                // 🛡️ Re-checa pausa humana e anti-duplicidade antes de interagir
+                // (humano ou outra resposta da IA pode ter sido enviada enquanto o Gemini pensava)
                 const preSendPause = await aiStateStore.isAIPaused(company_id, contactKey);
                 if (preSendPause.paused) {
                     console.log(`   ⏸️ [SENTINEL] Humano assumiu durante geração (${preSendPause.reason}). Abortando envio.`);
                     return;
+                }
+
+                // Se já existe uma resposta nossa enviada DEPOIS desta mensagem do cliente, aborta para nunca duplicar
+                if (msgTime && !Number.isNaN(msgTime)) {
+                    const { data: newerReply } = await supabase
+                        .from('messages')
+                        .select('id')
+                        .eq('company_id', company_id)
+                        .eq('remote_jid', remote_jid)
+                        .eq('from_me', true)
+                        .gt('created_at', new Date(msgTime).toISOString())
+                        .limit(1)
+                        .maybeSingle();
+
+                    if (newerReply) {
+                        console.log(`   🛡️ [SENTINEL] Resposta posterior já enviada para ${remote_jid}. Abortando envio duplicado.`);
+                        return;
+                    }
                 }
 
                 // PASSO 1: Marcar como lida ("Visualizou") via Gateway
@@ -1059,6 +1083,8 @@ export const internalProcessAI = async (messageData) => {
             }
         }
     } finally {
+        clearTimeout(lockTimer);
+        processingLock.delete(lockKey);
         processingLock.delete(originalLockJid);
         if (remote_jid !== originalLockJid) {
             processingLock.delete(remote_jid);

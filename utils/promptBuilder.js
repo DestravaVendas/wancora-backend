@@ -148,13 +148,14 @@ const SALES_TECHNIQUES_PROMPTS = {
 };
 
 const WHATSAPP_FORMATTING_RULES = `
-[REGRAS DE FORMATAÇÃO WHATSAPP]
+[REGRAS DE FORMATAÇÃO E ESCRITA WHATSAPP]
 - Use a formatação nativa do WhatsApp (NÃO use Markdown web).
 - Negrito: *texto*
 - Itálico: _texto_
 - Tachado: ~texto~
 - Listas: Use hífens (-) ou emojis (👉).
 - Use [SPLIT] para dividir a resposta em balões separados (NÃO use \\n\\n para simular múltiplos balões).
+- ESCRITA LIMPA (ZERO ABREVIAÇÕES): NUNCA use abreviações como "vc", "vcs", "2 min", "min", "pra", "pq", "tb", "tbm", "q". Escreva sempre as palavras completas e corretas ("você", "vocês", "2 minutos", "para", "porque", "também", "WhatsApp"), mantendo a conversa leve, natural e profissional.
 `;
 
 /**

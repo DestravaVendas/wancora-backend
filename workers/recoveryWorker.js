@@ -188,9 +188,19 @@ const markAsFailure = async (msg) => {
     }
 };
 
+const canonicalChatKey = (companyId, remoteJid) => {
+    const raw = String(remoteJid || '').split('@')[0].replace(/\D/g, '');
+    // Unifica variantes BR com/sem 9º dígito na mesma chave de conversa
+    const canonical = (raw.startsWith('55') && raw.length === 13 && raw[4] === '9')
+        ? raw.slice(0, 4) + raw.slice(5)
+        : (raw || remoteJid);
+    return `${companyId}:${canonical}`;
+};
+
 /**
  * Varredura principal de conversas recentes no vácuo.
- * Se sessionFilter for passado, varre apenas aquela sessão/empresa (ex: pós-reconexão).
+ * Usa sinal real do WhatsApp/Baileys (contacts.unread_count) + histórico de mensagens
+ * normalizado por telefone BR (8/9 dígitos) para NUNCA re-disparar para quem já foi atendido.
  */
 export const runRecoveryCheck = async (sessionFilter = null) => {
     if (!sessionFilter && isRunningGlobal) return;
@@ -228,17 +238,38 @@ export const runRecoveryCheck = async (sessionFilter = null) => {
         }
         if (!recentMsgs || recentMsgs.length === 0) return;
 
-        // Agrupa por (company_id, remote_jid): como vem ordenado DESC, o 1º item é a última mensagem da conversa
+        // Agrupa por telefone canônico BR (unifica 8 e 9 dígitos): 1º item = última mensagem real
         const latestByChat = new Map();
         const userTurnCountByChat = new Map();
 
         for (const msg of recentMsgs) {
-            const chatKey = `${msg.company_id}:${msg.remote_jid}`;
+            const chatKey = canonicalChatKey(msg.company_id, msg.remote_jid);
             if (!latestByChat.has(chatKey)) {
                 latestByChat.set(chatKey, msg);
             }
             if (msg.from_me === false) {
                 userTurnCountByChat.set(chatKey, (userTurnCountByChat.get(chatKey) || 0) + 1);
+            }
+        }
+
+        // Busca unread_count sincronizado pelo Baileys em public.contacts para os chats candidatos
+        const candidateJids = Array.from(latestByChat.values())
+            .filter(m => m.from_me === false)
+            .map(m => m.remote_jid);
+
+        const unreadMap = new Map();
+        if (candidateJids.length > 0) {
+            const { data: contactRows } = await supabase
+                .from('contacts')
+                .select('company_id, jid, unread_count')
+                .in('jid', Array.from(new Set(candidateJids)));
+
+            if (contactRows) {
+                for (const c of contactRows) {
+                    const ck = canonicalChatKey(c.company_id, c.jid);
+                    const prev = unreadMap.get(ck) || 0;
+                    unreadMap.set(ck, Math.max(prev, Number(c.unread_count || 0)));
+                }
             }
         }
 
@@ -254,11 +285,21 @@ export const runRecoveryCheck = async (sessionFilter = null) => {
             // 3. Ignora silêncios intencionais já decididos pelo Sentinel
             if (latest.ai_error && SKIP_AI_ERRORS.has(latest.ai_error)) continue;
 
-            // 4. Ignora mensagens sem texto/transcrição (ex: protocolo/reação vazia)
+            // 4. 🛡️ VERIFICAÇÃO DIRETA DO ESTADO NO WHATSAPP (BAILEYS):
+            // Se já foi marcada como ai_processed=true sem erro E no WhatsApp (Baileys) está lida
+            // (unread_count === 0), significa que o chat já foi atendido/lido no WhatsApp — NÃO re-dispara!
+            const unreadCount = unreadMap.get(chatKey) || 0;
+            const isUnprocessed = latest.ai_processed === false || latest.ai_processed === null;
+            const isRetryableError = latest.ai_error === 'RATE_LIMIT_429';
+            if (!isUnprocessed && !isRetryableError && unreadCount <= 0) {
+                continue;
+            }
+
+            // 5. Ignora mensagens sem texto/transcrição (ex: protocolo/reação vazia)
             const effectiveText = (latest.transcription || latest.content || '').trim();
             if (!effectiveText) continue;
 
-            // 5. Ignora leads com bot desligado/pausado no CRM
+            // 6. Ignora leads com bot desligado/pausado no CRM
             const leadData = Array.isArray(latest.leads) ? latest.leads[0] : latest.leads;
             if (leadData && (leadData.bot_status === 'off' || leadData.bot_status === 'paused')) continue;
 
