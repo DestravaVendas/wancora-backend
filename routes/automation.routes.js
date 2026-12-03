@@ -8,7 +8,8 @@ import {
     aiRewriteCampaignCopy,
     updateCampaignStatus,
     getCampaignReport,
-    deleteCampaign
+    deleteCampaign,
+    retryCampaign
 } from "../controllers/campaignController.js";
 import { sendAppointmentConfirmation } from '../controllers/appointmentController.js';
 import { requireAuth } from "../middleware/auth.js";
@@ -78,6 +79,7 @@ router.post("/campaigns/send", requireAuth, createCampaign);
 router.post("/campaigns/test-send", requireAuth, sendCampaignTest);
 router.post("/campaigns/ai-rewrite", requireAuth, aiRewriteCampaignCopy);
 router.post("/campaigns/:id/status", requireAuth, updateCampaignStatus);
+router.post("/campaigns/:id/retry", requireAuth, retryCampaign);
 router.get("/campaigns/:id/report", requireAuth, getCampaignReport);
 router.delete("/campaigns/:id", requireAuth, deleteCampaign);
 

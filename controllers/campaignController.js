@@ -589,3 +589,135 @@ export const deleteCampaign = async (req, res) => {
         return res.status(500).json({ error: error.message || "Falha ao excluir campanha." });
     }
 };
+
+export const retryCampaign = async (req, res) => {
+    const companyId = req.user.companyId;
+    const { id } = req.params;
+    const {
+        name,
+        message,
+        ignoreWindow = true,
+        onlyFailed = true
+    } = req.body || {};
+
+    try {
+        const { data: campaign, error: cErr } = await supabase
+            .from('campaigns')
+            .select('*')
+            .eq('id', id)
+            .eq('company_id', companyId)
+            .single();
+
+        if (cErr || !campaign) {
+            return res.status(404).json({ error: "Campanha não encontrada." });
+        }
+
+        const nextName = String(name || campaign.name || 'Campanha').trim();
+        const nextMessage = message !== undefined ? String(message) : (campaign.message_template || '');
+        const cfg = campaign.warmup_config || {};
+        const nextCfg = {
+            ...cfg,
+            ...(ignoreWindow
+                ? { scheduleWindow: { ...(cfg.scheduleWindow || {}), enabled: false } }
+                : {})
+        };
+
+        let leadsQuery = supabase
+            .from('campaign_leads')
+            .select('id, lead_id, status, leads(name, phone)')
+            .eq('campaign_id', id);
+
+        if (onlyFailed) {
+            leadsQuery = leadsQuery.in('status', ['failed', 'pending']);
+        }
+
+        const { data: rows, error: lErr } = await leadsQuery;
+        if (lErr) throw lErr;
+
+        const eligible = (rows || []).filter(r => r?.leads?.phone);
+        if (eligible.length === 0) {
+            return res.status(400).json({ error: "Nenhum destinatário pendente ou com falha encontrado para reenviar." });
+        }
+
+        const eligibleIds = eligible.map(r => r.id);
+        await supabase
+            .from('campaign_leads')
+            .update({ status: 'pending', error_log: null, sent_at: null })
+            .in('id', eligibleIds);
+
+        const currentSent = onlyFailed ? Number(campaign.stats?.sent || 0) : 0;
+        const totalLeads = onlyFailed ? (currentSent + eligible.length) : eligible.length;
+        const nextStats = {
+            ...(campaign.stats || {}),
+            total: totalLeads,
+            sent: currentSent,
+            failed: 0,
+            processed: currentSent,
+            ab: {
+                a_sent: onlyFailed ? Number(campaign.stats?.ab?.a_sent || 0) : 0,
+                b_sent: onlyFailed ? Number(campaign.stats?.ab?.b_sent || 0) : 0,
+                a_failed: 0,
+                b_failed: 0
+            }
+        };
+
+        await supabase
+            .from('campaigns')
+            .update({
+                name: nextName,
+                message_template: nextMessage,
+                warmup_config: nextCfg,
+                status: 'processing',
+                scheduled_at: null,
+                failed_count: 0,
+                processed_count: currentSent,
+                stats: nextStats,
+                updated_at: new Date()
+            })
+            .eq('id', id)
+            .eq('company_id', companyId);
+
+        const abTest = nextCfg.abTest || { enabled: false, messageB: '', splitPercentA: 100 };
+        const useAb = Boolean(abTest.enabled && String(abTest.messageB || '').trim());
+        const splitA = Math.max(10, Math.min(90, Number(abTest.splitPercentA || 50)));
+        const media = nextCfg.media || null;
+
+        let enqueued = 0;
+        for (let i = 0; i < eligible.length; i++) {
+            const row = eligible[i];
+            const isVariantB = useAb && (((i * 37) % 100) >= splitA);
+            const variant = isVariantB ? 'B' : 'A';
+            const tpl = isVariantB ? abTest.messageB : nextMessage;
+            const jobMedia = isVariantB && abTest.mediaB?.url ? abTest.mediaB : media;
+
+            await campaignQueue.add(`camp_${id}_retry_${Date.now()}_${i}`, {
+                campaignId: id,
+                campaignLeadRowId: row.id,
+                campaignName: nextName,
+                companyId,
+                leadId: row.lead_id,
+                phone: row.leads.phone,
+                leadName: row.leads.name || 'Cliente',
+                variables: {},
+                variant,
+                sequenceIndex: i,
+                messageTemplate: tpl,
+                media: jobMedia,
+                enableAiFollowup: Boolean(campaign.enable_ai_followup),
+                followupAgentId: campaign.followup_agent_id || null,
+                aiWindowDays: Number(campaign.ai_window_days || 7)
+            }, {
+                delay: 0,
+                removeOnComplete: true,
+                removeOnFail: { count: 500 }
+            });
+            enqueued++;
+        }
+
+        console.log(`🔁 [CAMPAIGN] Re-disparo imediato iniciado para "${nextName}" (${enqueued} destinatários).`);
+        return res.json({ success: true, campaignId: id, enqueued });
+    } catch (error) {
+        console.error("❌ [CAMPAIGN] Erro ao reenviar campanha:", error);
+        return res.status(500).json({ error: error.message || "Falha ao reenviar campanha." });
+    }
+};
