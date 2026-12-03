@@ -427,21 +427,24 @@ export const startSession = async (sessionId, companyId) => {
 
                 await updateInstanceStatus(sessionId, companyId, updatePayload);
 
-                // Carrega apenas Grupos e Comunidades (com hierarquia isCommunity/linkedParent) em background leve
-                setTimeout(async () => {
+                // Carrega Grupos e Comunidades completos (nomes, hierarquia e fotos) em 2 passagens:
+                // 3s (rápido) e 18s (garante grupos que a Meta termina de sincronizar logo após o pareamento inicial)
+                const runGroupsFullSync = async (passLabel) => {
+                    if (!sock?.ws?.isOpen) return;
                     try {
                         const groupsMap = await sock.groupFetchAllParticipating();
                         const groupsList = Object.values(groupsMap || {});
                         if (groupsList.length > 0) {
                             await handleGroupsUpsert(groupsList, companyId);
-                            console.log(`👥 [GROUPS] ${groupsList.length} grupos/comunidades sincronizados para ${sessionId}.`);
-                            // Hidrata fotos de perfil dos grupos em background leve (não bloqueia Event Loop)
+                            console.log(`👥 [GROUPS ${passLabel}] ${groupsList.length} grupos/comunidades sincronizados para ${sessionId}.`);
                             hydrateGroupProfilePics(sock, groupsList, companyId, sessionId).catch(() => {});
                         }
                     } catch (e) {
-                        Logger.warn('baileys', `Falha ao buscar grupos/comunidades no boot`, { error: e.message }, companyId);
+                        Logger.warn('baileys', `Falha ao buscar grupos/comunidades no boot (${passLabel})`, { error: e.message }, companyId);
                     }
-                }, 3000);
+                };
+                setTimeout(() => runGroupsFullSync('PASS-1'), 3000);
+                setTimeout(() => runGroupsFullSync('PASS-2'), 18000);
 
                 setTimeout(() => subscribeToRecentChats(sock, companyId), 8000);
             }

@@ -1,7 +1,7 @@
 import { Queue, Worker } from 'bullmq';
 import { createClient } from '@supabase/supabase-js';
 import { GoogleGenAI } from '@google/genai';
-import spintax from 'spintax';
+import { resolveSpintax } from '../../utils/spintax.js';
 import getRedisClient from '../redisClient.js';
 import { whatsappGateway } from '../gateway/whatsappGateway.js';
 import { getSessionId } from '../../controllers/whatsappController.js';
@@ -34,7 +34,7 @@ export const renderTemplate = (rawText, ctx = {}) => {
     if (!rawText) return '';
     let out = String(rawText);
     try {
-        out = spintax.unspin(out);
+        out = resolveSpintax(out);
     } catch {}
 
     const firstName = ctx.lead_name ? String(ctx.lead_name).trim().split(/\s+/)[0] : 'Cliente';

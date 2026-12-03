@@ -45,6 +45,64 @@ export const enqueueMirrorTask = (job) => {
     setImmediate(runNext);
 };
 
+// Cache em memória de grupos já hidratados (evita chamar groupMetadata/profilePictureUrl repetidamente)
+const hydratedGroupsCache = new Map();
+const GROUP_HYDRATE_TTL_MS = 6 * 60 * 60 * 1000;
+
+const ensureGroupMetadataAndPic = async (sock, groupJid, companyId) => {
+    if (!sock || !groupJid || !companyId) return;
+    const cacheKey = `${companyId}:${groupJid}`;
+    const cachedAt = hydratedGroupsCache.get(cacheKey);
+    if (cachedAt && (Date.now() - cachedAt) < GROUP_HYDRATE_TTL_MS) return;
+
+    hydratedGroupsCache.set(cacheKey, Date.now());
+    try {
+        const { data: existing } = await supabase
+            .from('contacts')
+            .select('name, profile_pic_url')
+            .eq('company_id', companyId)
+            .eq('jid', groupJid)
+            .maybeSingle();
+
+        const needsName = !existing?.name || !existing.name.trim() || existing.name === groupJid;
+        const needsPic = !existing?.profile_pic_url;
+        if (!needsName && !needsPic) return;
+
+        let subject = existing?.name || null;
+        const extraData = { is_ignored: false };
+
+        if (needsName) {
+            const meta = await Promise.race([
+                sock.groupMetadata(groupJid),
+                new Promise((_, rej) => setTimeout(() => rej(new Error('TIMEOUT')), 8000))
+            ]).catch(() => null);
+
+            if (meta) {
+                if (meta.subject) subject = String(meta.subject).trim();
+                if (meta.isCommunity !== undefined) extraData.is_community = meta.isCommunity;
+                if (meta.linkedParent !== undefined) {
+                    extraData.parent_jid = meta.linkedParent ? normalizeJid(meta.linkedParent) : null;
+                }
+            }
+        }
+
+        let ppUrl = existing?.profile_pic_url || null;
+        if (needsPic) {
+            ppUrl = await Promise.race([
+                sock.profilePictureUrl(groupJid, 'image'),
+                new Promise((_, rej) => setTimeout(() => rej(new Error('TIMEOUT')), 6000))
+            ]).catch(() => null);
+        }
+
+        if (subject || ppUrl || extraData.is_community !== undefined || extraData.parent_jid !== undefined) {
+            await upsertContact(groupJid, companyId, subject, ppUrl, true, null, false, null, extraData);
+        }
+    } catch {
+        // Permite tentar novamente mais tarde se falhou por rede
+        hydratedGroupsCache.delete(cacheKey);
+    }
+};
+
 const processMirrorJob = async ({
     msgId,
     unwrapped,
@@ -76,14 +134,20 @@ const processMirrorJob = async ({
             last_message_at: new Date(),
             ...(isRealtime ? { is_ignored: false } : {})
         });
-    } else if (participantJid && !fromMe && pushName) {
-        // Participante de grupo: salva nome/push_name para exibir dentro do grupo,
-        // mas força last_message_at: null para JAMAIS poluir o Inbox privado!
-        await upsertContact(participantJid, companyId, pushName, null, false, null, false, null, {
-            last_message_at: null
-        });
-        if (isRealtime && fetchProfilePic && sock) {
-            refreshContactInfo(sock, participantJid, companyId, pushName).catch(() => {});
+    } else {
+        // Garante que o próprio grupo tenha nome real (subject) e foto de perfil hidratados automaticamente!
+        if (sock) {
+            ensureGroupMetadataAndPic(sock, jid, companyId).catch(() => {});
+        }
+        if (participantJid && !fromMe && pushName) {
+            // Participante de grupo: salva nome/push_name para exibir dentro do grupo,
+            // mas força last_message_at: null para JAMAIS poluir o Inbox privado!
+            await upsertContact(participantJid, companyId, pushName, null, false, null, false, null, {
+                last_message_at: null
+            });
+            if (isRealtime && fetchProfilePic && sock) {
+                refreshContactInfo(sock, participantJid, companyId, pushName).catch(() => {});
+            }
         }
     }
 

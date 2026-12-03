@@ -1,6 +1,6 @@
 import { createClient } from "@supabase/supabase-js";
 import { GoogleGenAI } from "@google/genai";
-import spintax from "spintax";
+import { resolveSpintax } from "../utils/spintax.js";
 import { campaignQueue } from "../workers/campaignQueue.js";
 import { sendMessage } from "../services/baileys/sender.js";
 import { getSessionId } from "./whatsappController.js";
@@ -9,6 +9,8 @@ import { aiStateStore } from "../services/ai/aiStateStore.js";
 const supabase = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_KEY, {
     auth: { persistSession: false }
 });
+
+export { resolveSpintax };
 
 const normalizePhone = (raw) => {
     const digits = String(raw || '').replace(/\D/g, '');
@@ -19,7 +21,7 @@ const normalizePhone = (raw) => {
 
 export const renderCampaignMessage = (template, recipient) => {
     if (!template) return '';
-    let text = spintax.unspin(String(template));
+    let text = resolveSpintax(String(template));
     const fullName = String(recipient?.name || 'Cliente').trim() || 'Cliente';
     const firstName = fullName.split(/\s+/)[0] || 'Cliente';
     const phone = String(recipient?.phone || '');
