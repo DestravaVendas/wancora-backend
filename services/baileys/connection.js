@@ -421,30 +421,57 @@ export const startSession = async (sessionId, companyId) => {
                     updatePayload.name = sock.user?.name || sock.user?.verifiedName || null;
                 }
 
-                // Sem download de histórico antigo: marca imediatamente como completed (100%)
-                updatePayload.sync_status = 'completed';
-                updatePayload.sync_percent = 100;
+                // Inicia conectado e sincroniza grupos + nomes + fotos completos antes de marcar 100%
+                updatePayload.sync_status = 'syncing';
+                updatePayload.sync_percent = 25;
 
                 await updateInstanceStatus(sessionId, companyId, updatePayload);
 
-                // Carrega Grupos e Comunidades completos (nomes, hierarquia e fotos) em 2 passagens:
-                // 3s (rápido) e 18s (garante grupos que a Meta termina de sincronizar logo após o pareamento inicial)
-                const runGroupsFullSync = async (passLabel) => {
+                // Carrega Grupos e Comunidades COMPLETOS (nomes em bulk + fotos em pool de 4) logo no login!
+                const runGroupsFullSync = async (passLabel, isInitialPass = false) => {
                     if (!sock?.ws?.isOpen) return;
                     try {
-                        const groupsMap = await sock.groupFetchAllParticipating();
-                        const groupsList = Object.values(groupsMap || {});
+                        let groupsMap = await sock.groupFetchAllParticipating();
+                        let groupsList = Object.values(groupsMap || {});
+
+                        // Se no 1º segundo ainda veio vazio (handshake recém-aberto), tenta 1x após 3s
+                        if (isInitialPass && groupsList.length === 0 && sock?.ws?.isOpen) {
+                            await new Promise(r => setTimeout(r, 3000));
+                            groupsMap = await sock.groupFetchAllParticipating().catch(() => ({}));
+                            groupsList = Object.values(groupsMap || {});
+                        }
+
                         if (groupsList.length > 0) {
                             await handleGroupsUpsert(groupsList, companyId);
-                            console.log(`👥 [GROUPS ${passLabel}] ${groupsList.length} grupos/comunidades sincronizados para ${sessionId}.`);
-                            hydrateGroupProfilePics(sock, groupsList, companyId, sessionId).catch(() => {});
+                            console.log(`👥 [GROUPS ${passLabel}] ${groupsList.length} grupos/comunidades sincronizados em bulk para ${sessionId}.`);
+
+                            if (isInitialPass) {
+                                await updateInstanceStatus(sessionId, companyId, { sync_status: 'syncing', sync_percent: 55 });
+                            }
+
+                            await hydrateGroupProfilePics(sock, groupsList, companyId, sessionId, {
+                                blockingLimit: isInitialPass ? 60 : 0,
+                                onProgress: isInitialPass
+                                    ? (ratio) => updateInstanceStatus(sessionId, companyId, {
+                                        sync_status: 'syncing',
+                                        sync_percent: Math.min(95, 55 + Math.round(ratio * 40))
+                                    })
+                                    : null
+                            });
                         }
                     } catch (e) {
                         Logger.warn('baileys', `Falha ao buscar grupos/comunidades no boot (${passLabel})`, { error: e.message }, companyId);
+                    } finally {
+                        if (isInitialPass) {
+                            await updateInstanceStatus(sessionId, companyId, { sync_status: 'completed', sync_percent: 100 });
+                        }
                     }
                 };
-                setTimeout(() => runGroupsFullSync('PASS-1'), 3000);
-                setTimeout(() => runGroupsFullSync('PASS-2'), 18000);
+
+                // Executa a sincronização inicial completa imediatamente (não bloqueia o Event Loop)
+                runGroupsFullSync('BOOT', true).catch(() => {});
+                // 2ª passagem silenciosa aos 25s para capturar grupos extras entregues tardiamente pela Meta
+                setTimeout(() => runGroupsFullSync('PASS-2', false), 25000);
 
                 setTimeout(() => subscribeToRecentChats(sock, companyId), 8000);
             }

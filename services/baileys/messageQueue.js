@@ -123,11 +123,13 @@ if (redisConnection && shouldRunWorker) {
     });
 
     messageWorker.on('completed', (job) => {
-        console.log(`✅ [MESSAGE WORKER] Mensagem ${job.data.msg?.key?.id} processada com sucesso.`);
+        const msgId = job?.data?.msgId || job?.data?.msg?.key?.id || job?.id;
+        console.log(`✅ [MESSAGE WORKER] Mensagem ${msgId} processada com sucesso.`);
     });
 
     messageWorker.on('failed', (job, err) => {
-        console.error(`❌ [MESSAGE WORKER] Mensagem ${job?.data?.msg?.key?.id} falhou:`, err.message);
+        const msgId = job?.data?.msgId || job?.data?.msg?.key?.id || job?.id;
+        console.error(`❌ [MESSAGE WORKER] Mensagem ${msgId} falhou:`, err.message);
     });
 }
 

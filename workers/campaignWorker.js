@@ -338,6 +338,20 @@ const worker = new Worker('campaign-sender', async (job) => {
 
         await updateCampaignStats(campaignId, 'failed');
 
+        // Atualiza também contadores A/B de falha para manter consistência com stats.failed
+        try {
+            const { data: freshCamp } = await supabase
+                .from('campaigns')
+                .select('stats')
+                .eq('id', campaignId)
+                .maybeSingle();
+            const freshStats = freshCamp?.stats || {};
+            const ab = freshStats.ab || { a_sent: 0, b_sent: 0, a_failed: 0, b_failed: 0 };
+            if (variant === 'B') ab.b_failed = (ab.b_failed || 0) + 1;
+            else ab.a_failed = (ab.a_failed || 0) + 1;
+            await supabase.from('campaigns').update({ stats: { ...freshStats, ab } }).eq('id', campaignId);
+        } catch {}
+
         const { count: pendingCount } = await supabase
             .from('campaign_leads')
             .select('id', { count: 'exact', head: true })
