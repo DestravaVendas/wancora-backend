@@ -17,10 +17,15 @@ const CONFIG_CACHE_TTL_SEC = 60;                                                
 const IGNORED_CACHE_TTL_SEC = 120;                                                    // 2 min
 const ACTIVE_SESSION_TTL_SEC = 86400;                                                 // 24 horas (sessão de atendimento)
 
-// Fallback em RAM com expiração (usado apenas se Redis estiver indisponível)
+// Fallback em RAM com expiração + teto de memória (usado como cache quente e fallback se Redis oscilar)
+const MAX_RAM_STORE_KEYS = 20000;
 const ramStore = new Map();
 
 const ramSet = (key, value, ttlSec) => {
+    if (ramStore.size >= MAX_RAM_STORE_KEYS && !ramStore.has(key)) {
+        const firstKey = ramStore.keys().next().value;
+        if (firstKey !== undefined) ramStore.delete(firstKey);
+    }
     ramStore.set(key, { value, expiresAt: Date.now() + ttlSec * 1000 });
 };
 
@@ -86,82 +91,98 @@ export const getBrPhoneVariants = (jidOrPhone) => {
 };
 
 // ============================================================================
-// 1. ANTI-ECO (IDs enviados pela IA / Automações)
+// 1. ANTI-ECO (IDs enviados pela IA / Automações — Dual-Write RAM + Redis)
 // ============================================================================
 export const markAiSent = async (sessionId, msgId, origin = 'ai') => {
     if (!sessionId || !msgId) return;
     const key = `ai:sent:${sessionId}:${msgId}`;
+    // SEMPRE grava em RAM primeiro (imune a queda do Redis entre envio e echo do Baileys!)
+    ramSet(key, origin, SENT_ID_TTL_SEC);
     const redis = getReadyRedis();
     if (redis) {
-        await redis.set(key, origin, 'EX', SENT_ID_TTL_SEC);
-    } else {
-        ramSet(key, origin, SENT_ID_TTL_SEC);
+        try { await redis.set(key, origin, 'EX', SENT_ID_TTL_SEC); } catch {}
     }
 };
 
 export const isAiSent = async (sessionId, msgId) => {
     if (!sessionId || !msgId) return false;
     const key = `ai:sent:${sessionId}:${msgId}`;
+    if (ramGet(key)) return true;
     const redis = getReadyRedis();
     if (redis) {
-        const val = await redis.get(key);
-        return Boolean(val);
+        try {
+            const val = await redis.get(key);
+            return Boolean(val);
+        } catch {}
     }
-    return Boolean(ramGet(key));
+    return false;
 };
 
 // ============================================================================
-// 2. TRAVA DE PAUSA HUMANA (Celular ou Tela do Wancora CRM)
+// 2. TRAVA DE PAUSA HUMANA (Celular ou Tela do Wancora CRM — Dual-Write RAM + Redis)
 // ============================================================================
 export const pauseAI = async (companyId, jidOrPhone, reason = 'human_phone', ttlSec = DEFAULT_HUMAN_PAUSE_TTL_SEC) => {
     const contactKey = normalizeContactKey(jidOrPhone);
     if (!companyId || !contactKey) return;
-    const key = `ai:paused:${companyId}:${contactKey}`;
+    const variants = getBrPhoneVariants(contactKey);
     const payload = JSON.stringify({ reason, pausedAt: Date.now() });
     const redis = getReadyRedis();
 
-    if (redis) {
-        await redis.set(key, payload, 'EX', ttlSec);
-        // Cancela qualquer buffer de debounce pendente e encerra sessão ativa de atendimento
-        const listKey = `ai_buffer_list:${companyId}:${contactKey}`;
-        const timeKey = `ai_buffer_time:${companyId}:${contactKey}`;
-        const sessionKey = `ai:active_session:${companyId}:${contactKey}`;
-        await redis.del(listKey, timeKey, sessionKey);
-    } else {
+    for (const variant of variants) {
+        const key = `ai:paused:${companyId}:${variant}`;
         ramSet(key, payload, ttlSec);
-        ramDel(`ai:active_session:${companyId}:${contactKey}`);
+        ramDel(`ai:active_session:${companyId}:${variant}`);
+        if (redis) {
+            try {
+                await redis.set(key, payload, 'EX', ttlSec);
+                await redis.del(
+                    `ai_buffer_list:${companyId}:${variant}`,
+                    `ai_buffer_time:${companyId}:${variant}`,
+                    `ai:active_session:${companyId}:${variant}`
+                );
+            } catch {}
+        }
     }
 };
 
 export const resumeAI = async (companyId, jidOrPhone) => {
     const contactKey = normalizeContactKey(jidOrPhone);
     if (!companyId || !contactKey) return;
-    const key = `ai:paused:${companyId}:${contactKey}`;
+    const variants = getBrPhoneVariants(contactKey);
     const redis = getReadyRedis();
-    if (redis) {
-        await redis.del(key);
-    } else {
+    for (const variant of variants) {
+        const key = `ai:paused:${companyId}:${variant}`;
         ramDel(key);
+        if (redis) {
+            try { await redis.del(key); } catch {}
+        }
     }
 };
 
 export const isAIPaused = async (companyId, jidOrPhone) => {
     const contactKey = normalizeContactKey(jidOrPhone);
     if (!companyId || !contactKey) return { paused: false, reason: null };
-    const key = `ai:paused:${companyId}:${contactKey}`;
+    const variants = getBrPhoneVariants(contactKey);
     const redis = getReadyRedis();
-    const raw = redis ? await redis.get(key) : ramGet(key);
-    if (!raw) return { paused: false, reason: null };
-    try {
-        const parsed = JSON.parse(raw);
-        return { paused: true, reason: parsed.reason || 'paused' };
-    } catch {
-        return { paused: true, reason: 'paused' };
+    for (const variant of variants) {
+        const key = `ai:paused:${companyId}:${variant}`;
+        let raw = ramGet(key);
+        if (!raw && redis) {
+            try { raw = await redis.get(key); } catch {}
+        }
+        if (!raw) continue;
+        try {
+            const parsed = JSON.parse(raw);
+            return { paused: true, reason: parsed.reason || 'paused' };
+        } catch {
+            return { paused: true, reason: 'paused' };
+        }
     }
+    return { paused: false, reason: null };
 };
 
 // ============================================================================
-// 3. OBSERVADOR DE PRESENÇA (composing / recording)
+// 3. OBSERVADOR DE PRESENÇA (composing / recording — Dual-Write RAM + Redis)
 // ============================================================================
 export const setClientPresence = async (companyId, jidOrPhone, state) => {
     const contactKey = normalizeContactKey(jidOrPhone);
@@ -170,16 +191,14 @@ export const setClientPresence = async (companyId, jidOrPhone, state) => {
     const redis = getReadyRedis();
 
     if (state === 'composing' || state === 'recording') {
+        ramSet(key, state, PRESENCE_TTL_SEC);
         if (redis) {
-            await redis.set(key, state, 'EX', PRESENCE_TTL_SEC);
-        } else {
-            ramSet(key, state, PRESENCE_TTL_SEC);
+            try { await redis.set(key, state, 'EX', PRESENCE_TTL_SEC); } catch {}
         }
     } else {
+        ramDel(key);
         if (redis) {
-            await redis.del(key);
-        } else {
-            ramDel(key);
+            try { await redis.del(key); } catch {}
         }
     }
 };
@@ -188,9 +207,16 @@ export const isClientActive = async (companyId, jidOrPhone) => {
     const contactKey = normalizeContactKey(jidOrPhone);
     if (!companyId || !contactKey) return false;
     const key = `ai:presence:${companyId}:${contactKey}`;
+    const ramVal = ramGet(key);
+    if (ramVal === 'composing' || ramVal === 'recording') return true;
     const redis = getReadyRedis();
-    const val = redis ? await redis.get(key) : ramGet(key);
-    return val === 'composing' || val === 'recording';
+    if (redis) {
+        try {
+            const val = await redis.get(key);
+            return val === 'composing' || val === 'recording';
+        } catch {}
+    }
+    return false;
 };
 
 // ============================================================================
@@ -222,15 +248,20 @@ export const getTranscript = async (msgId) => {
     if (!msgId) return null;
     const key = `ai:transcript:${msgId}`;
     const redis = getReadyRedis();
-    return redis ? await redis.get(key) : ramGet(key);
+    if (redis) {
+        try { return await redis.get(key); } catch {}
+    }
+    return ramGet(key);
 };
 
 export const isTranscriptPending = async (msgId) => {
     if (!msgId) return false;
     const key = `ai:transcript_pending:${msgId}`;
     const redis = getReadyRedis();
-    const val = redis ? await redis.get(key) : ramGet(key);
-    return Boolean(val);
+    if (redis) {
+        try { return Boolean(await redis.get(key)); } catch {}
+    }
+    return Boolean(ramGet(key));
 };
 
 // ============================================================================
@@ -325,15 +356,17 @@ export const appendSessionTurn = async (companyId, jidOrPhone, role, text) => {
     const redis = getReadyRedis();
 
     if (redis) {
-        await redis.rpush(key, entry);
-        await redis.ltrim(key, -MAX_RECENT_TURNS, -1);
-        await redis.expire(key, TURNS_TTL_SEC);
-    } else {
-        const list = ramGet(key) || [];
-        list.push(entry);
-        const trimmed = list.slice(-MAX_RECENT_TURNS);
-        ramSet(key, trimmed, TURNS_TTL_SEC);
+        try {
+            await redis.rpush(key, entry);
+            await redis.ltrim(key, -MAX_RECENT_TURNS, -1);
+            await redis.expire(key, TURNS_TTL_SEC);
+            return;
+        } catch {}
     }
+    const list = ramGet(key) || [];
+    list.push(entry);
+    const trimmed = list.slice(-MAX_RECENT_TURNS);
+    ramSet(key, trimmed, TURNS_TTL_SEC);
 };
 
 export const getRecentTurns = async (companyId, jidOrPhone) => {
@@ -342,7 +375,13 @@ export const getRecentTurns = async (companyId, jidOrPhone) => {
 
     const key = `ai:turns:${companyId}:${contactKey}`;
     const redis = getReadyRedis();
-    const rawList = redis ? await redis.lrange(key, 0, -1) : (ramGet(key) || []);
+    let rawList = null;
+    if (redis) {
+        try { rawList = await redis.lrange(key, 0, -1); } catch {}
+    }
+    if (!Array.isArray(rawList)) {
+        rawList = ramGet(key) || [];
+    }
 
     return rawList.map(item => {
         try { return JSON.parse(item); } catch { return null; }
@@ -356,7 +395,11 @@ export const getCompanyAIConfig = async (companyId) => {
     if (!companyId) return { agents: [], aiConfig: null };
     const key = `ai:config:${companyId}`;
     const redis = getReadyRedis();
-    const cached = redis ? await redis.get(key) : ramGet(key);
+    let cached = null;
+    if (redis) {
+        try { cached = await redis.get(key); } catch {}
+    }
+    if (!cached) cached = ramGet(key);
 
     if (cached) {
         try { return JSON.parse(cached); } catch {}
@@ -478,11 +521,11 @@ export const authorizeLead = async (companyId, jidOrPhone, opts = {}) => {
 
     const key = `ai:allow:${companyId}:${contactKey}`;
     const serialized = JSON.stringify(payload);
+    // Dual-write RAM + Redis: sobrevive à queda do Redis instantaneamente
+    ramSet(key, serialized, safeTtl);
     const redis = getReadyRedis();
     if (redis) {
-        await redis.set(key, serialized, 'EX', safeTtl);
-    } else {
-        ramSet(key, serialized, safeTtl);
+        try { await redis.set(key, serialized, 'EX', safeTtl); } catch {}
     }
 
     // Persiste em ai_lead_memories para sobreviver a restart do Redis
@@ -506,15 +549,24 @@ export const authorizeLead = async (companyId, jidOrPhone, opts = {}) => {
 };
 
 export const revokeLeadAuthorization = async (companyId, jidOrPhone) => {
-    const contactKey = normalizeContactKey(jidOrPhone);
-    if (!companyId || !contactKey) return;
+    const variants = getBrPhoneVariants(jidOrPhone);
+    if (!companyId || variants.length === 0) return;
+    const contactKey = variants[0];
 
-    const key = `ai:allow:${companyId}:${contactKey}`;
+    // Dual-delete/invalidate: atualiza RAM imediatamente em TODAS as variantes (mesmo com Redis online!)
+    for (const vKey of variants) {
+        ramSet(`ai:allow:${companyId}:${vKey}`, 'NONE', NEGATIVE_ALLOW_CACHE_TTL_SEC);
+    }
+
     const redis = getReadyRedis();
     if (redis) {
-        await redis.set(key, 'NONE', 'EX', NEGATIVE_ALLOW_CACHE_TTL_SEC);
-    } else {
-        ramSet(key, 'NONE', NEGATIVE_ALLOW_CACHE_TTL_SEC);
+        try {
+            const pipeline = redis.pipeline();
+            for (const vKey of variants) {
+                pipeline.set(`ai:allow:${companyId}:${vKey}`, 'NONE', 'EX', NEGATIVE_ALLOW_CACHE_TTL_SEC);
+            }
+            await pipeline.exec();
+        } catch {}
     }
 
     try {
@@ -529,7 +581,7 @@ export const revokeLeadAuthorization = async (companyId, jidOrPhone) => {
                 updated_at: new Date().toISOString()
             })
             .eq('company_id', companyId)
-            .eq('contact_key', contactKey);
+            .in('contact_key', variants);
     } catch {
         // Silencioso
     }
@@ -542,11 +594,14 @@ export const getLeadAuthorization = async (companyId, jidOrPhone) => {
 
     const redis = getReadyRedis();
 
-    // 1. Tenta cache Redis/RAM em todas as variantes (com e sem 9º dígito BR)
+    // 1. Tenta cache RAM + Redis em todas as variantes (com e sem 9º dígito BR)
     let allNegative = true;
     for (const vKey of variants) {
         const key = `ai:allow:${companyId}:${vKey}`;
-        const cached = redis ? await redis.get(key) : ramGet(key);
+        let cached = ramGet(key);
+        if (!cached && redis) {
+            try { cached = await redis.get(key); } catch {}
+        }
         if (cached && cached !== 'NONE') {
             try {
                 const parsed = JSON.parse(cached);
@@ -590,8 +645,10 @@ export const getLeadAuthorization = async (companyId, jidOrPhone) => {
                 const serialized = JSON.stringify(payload);
                 for (const vKey of variants) {
                     const key = `ai:allow:${companyId}:${vKey}`;
-                    if (redis) await redis.set(key, serialized, 'EX', remainingSec);
-                    else ramSet(key, serialized, remainingSec);
+                    ramSet(key, serialized, remainingSec);
+                    if (redis) {
+                        try { await redis.set(key, serialized, 'EX', remainingSec); } catch {}
+                    }
                 }
                 return payload;
             }
@@ -622,17 +679,24 @@ export const setActiveAgentSession = async (companyId, jidOrPhone, sessionData, 
         startedAt: sessionData.startedAt || Date.now(),
         updatedAt: Date.now()
     });
+    ramSet(key, payload, ttlSec);
     const redis = getReadyRedis();
-    if (redis) await redis.set(key, payload, 'EX', ttlSec);
-    else ramSet(key, payload, ttlSec);
+    if (redis) {
+        try { await redis.set(key, payload, 'EX', ttlSec); } catch {}
+    }
 };
 
 export const getActiveAgentSession = async (companyId, jidOrPhone) => {
     const contactKey = normalizeContactKey(jidOrPhone);
     if (!companyId || !contactKey) return null;
     const key = `ai:active_session:${companyId}:${contactKey}`;
-    const redis = getReadyRedis();
-    const raw = redis ? await redis.get(key) : ramGet(key);
+    let raw = ramGet(key);
+    if (!raw) {
+        const redis = getReadyRedis();
+        if (redis) {
+            try { raw = await redis.get(key); } catch {}
+        }
+    }
     if (!raw) return null;
     try {
         return JSON.parse(raw);
@@ -645,9 +709,11 @@ export const clearActiveAgentSession = async (companyId, jidOrPhone) => {
     const contactKey = normalizeContactKey(jidOrPhone);
     if (!companyId || !contactKey) return;
     const key = `ai:active_session:${companyId}:${contactKey}`;
+    ramDel(key);
     const redis = getReadyRedis();
-    if (redis) await redis.del(key);
-    else ramDel(key);
+    if (redis) {
+        try { await redis.del(key); } catch {}
+    }
 };
 
 export const aiStateStore = {

@@ -168,7 +168,7 @@ const runNudgeCheck = async () => {
             const companyAICfg = await aiStateStore.getCompanyAIConfig(companyId);
             const listeningMode = companyAICfg?.aiConfig?.listening_mode || 'open';
 
-            const { data: msgs, error: msgErr } = await supabase
+            const { data: msgsRaw, error: msgErr } = await supabase
                 .from('messages')
                 .select('id, whatsapp_id, session_id, remote_jid, from_me, content, created_at, read_at, leads(bot_status)')
                 .eq('company_id', companyId)
@@ -178,10 +178,12 @@ const runNudgeCheck = async () => {
                 .not('remote_jid', 'like', '%@broadcast')
                 .neq('remote_jid', 'status@broadcast')
                 .eq('is_deleted', false)
-                .order('created_at', { ascending: true })
+                .order('created_at', { ascending: false })
                 .limit(500);
 
-            if (msgErr || !msgs || msgs.length === 0) continue;
+            if (msgErr || !msgsRaw || msgsRaw.length === 0) continue;
+            // Reverte para ordem cronológica (garante que pegamos as 500 mais RECENTES e não as mais antigas)
+            const msgs = [...msgsRaw].reverse();
 
             // Agrupa mensagens em ordem cronológica por telefone canônico BR
             const chats = new Map();

@@ -27,6 +27,9 @@ const supabase = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_KEY
 
 export const sessions = new Map();
 const retries = new Map();
+const reconnectTimers = new Map(); // Controla timers pendentes para cancelar em 401/403/deleteSession
+const startingSessions = new Set(); // Previne race condition de 2 startSession simultâneos (440 conflict)
+let watchdogRunning = false;
 // 🔴 [ANTI-BAN] Sessões encerradas por logout (401/403 - loggedOut).
 // O Watchdog NUNCA deve tentar reviver uma sessão neste Set (Hard Rule §12.3).
 const bannedSessions = new Set();
@@ -34,52 +37,140 @@ const sessionLocks = new Map(); // 🛡️ [LOCK] Heartbeats das travas
 const pairingCache = new Map(); // 🛡️ [PAIRING] Cache curto para evitar regeneração em loop (TTL 45s)
 const pairingInFlight = new Map(); // 🛡️ [PAIRING] Evita chamadas concorrentes duplicadas ao Baileys
 
+// =============================================================================
+// ⚡ CACHES EM RAM PADRÃO EVOLUTION API (ZERO BLOQUEIO DE REDIS NO SOCKET)
+// =============================================================================
+const createTtlCache = (defaultTtlMs = 600_000, maxSize = 2000) => {
+    const store = new Map();
+    const prune = () => {
+        const now = Date.now();
+        for (const [k, v] of store.entries()) {
+            if (v.expiresAt <= now) store.delete(k);
+        }
+        while (store.size > maxSize) {
+            const firstKey = store.keys().next().value;
+            store.delete(firstKey);
+        }
+    };
+    const pruneTimer = setInterval(prune, 120_000);
+    pruneTimer.unref();
+    return {
+        get: (key) => {
+            const entry = store.get(key);
+            if (!entry) return undefined;
+            if (entry.expiresAt <= Date.now()) {
+                store.delete(key);
+                return undefined;
+            }
+            return entry.value;
+        },
+        set: (key, value, ttlMs = defaultTtlMs) => {
+            if (store.size >= maxSize) prune();
+            store.set(key, { value, expiresAt: Date.now() + ttlMs });
+        },
+        del: (key) => { store.delete(key); },
+        flushAll: () => { store.clear(); },
+        destroy: () => { clearInterval(pruneTimer); store.clear(); }
+    };
+};
+
+// Cache em RAM das últimas 500 mensagens enviadas (para retry instantâneo de Bad MAC em getMessage)
+const sentMessageStore = createTtlCache(30 * 60 * 1000, 500);
+// Cache em RAM de metadados de grupos (evita flood de groupMetadata na Meta)
+const groupMetadataCache = createTtlCache(5 * 60 * 1000, 500);
+
+export const cacheSentMessage = (sentMsg) => {
+    if (!sentMsg?.key?.id || !sentMsg?.message) return;
+    sentMessageStore.set(sentMsg.key.id, sentMsg.message);
+};
+
+export const invalidateGroupMetadataCache = (jid) => {
+    if (jid) groupMetadataCache.del(jid);
+};
+
+const isSessionBanned = async (sessionId) => {
+    if (bannedSessions.has(sessionId)) return true;
+    try {
+        const redis = getRedisClient();
+        if (redis && redis.status === 'ready') {
+            const flag = await redis.get(`wa:banned:${sessionId}`);
+            if (flag === '1') {
+                bannedSessions.add(sessionId);
+                return true;
+            }
+        }
+    } catch {}
+    return false;
+};
+
+const clearReconnectTimer = (sessionId) => {
+    const t = reconnectTimers.get(sessionId);
+    if (t) {
+        clearTimeout(t);
+        reconnectTimers.delete(sessionId);
+    }
+};
+
 const BOOT_DELAY = 12000; // 12s para garantir que instâncias antigas do Render encerrem via SIGTERM
 
 const logger = pino({ level: 'fatal' });
 
-// 🛡️ [LOCK] Funções de Gerenciamento de Travas de Sessão (Evita Duplicidade)
+// 🛡️ [LOCK] Funções de Gerenciamento de Travas de Sessão (100% blindadas contra queda de Redis)
 const acquireLock = async (sessionId) => {
     const redis = getRedisClient();
-    if (!redis) return true; // Se não tem redis, ignora (risco de duplicidade)
-    const lockKey = `lock:session:${sessionId}`;
-    // Tenta adquirir a trava por 45 segundos usando o INSTANCE_ID único do container
-    const acquired = await redis.set(lockKey, INSTANCE_ID, 'NX', 'PX', 45000);
-    return acquired === 'OK';
+    if (!redis || redis.status !== 'ready') return true;
+    try {
+        const lockKey = `lock:session:${sessionId}`;
+        const acquired = await redis.set(lockKey, INSTANCE_ID, 'NX', 'PX', 45000);
+        return acquired === 'OK';
+    } catch {
+        // Se Redis oscilar durante reconexão, não bloqueia a sessão local
+        return true;
+    }
 };
 
 const renewLock = async (sessionId) => {
     const redis = getRedisClient();
-    if (!redis) return;
-    const lockKey = `lock:session:${sessionId}`;
-    await redis.pexpire(lockKey, 45000);
+    if (!redis || redis.status !== 'ready') return;
+    try {
+        const lockKey = `lock:session:${sessionId}`;
+        await redis.pexpire(lockKey, 45000);
+    } catch {
+        // Silencioso: nunca lança UnhandledPromiseRejection em setInterval
+    }
 };
 
 const releaseLock = async (sessionId) => {
     const redis = getRedisClient();
-    if (!redis) return;
-    const lockKey = `lock:session:${sessionId}`;
-    const current = await redis.get(lockKey);
-    if (current === INSTANCE_ID) {
-        await redis.del(lockKey);
-    }
+    if (!redis || redis.status !== 'ready') return;
+    try {
+        const lockKey = `lock:session:${sessionId}`;
+        const current = await redis.get(lockKey);
+        if (current === INSTANCE_ID) {
+            await redis.del(lockKey);
+        }
+    } catch {}
 };
 
 const subscribeToRecentChats = async (sock, companyId) => {
     try {
+        // Padrão Evolution: evita rajada de 20 presenceSubscribe no boot; assina apenas até 5 chats ativos nas últimas 2h
+        const twoHoursAgo = new Date(Date.now() - 2 * 60 * 60 * 1000).toISOString();
         const { data: recent } = await supabase
             .from('contacts')
             .select('jid')
             .eq('company_id', companyId)
             .eq('is_ignored', false)
+            .gte('last_message_at', twoHoursAgo)
             .order('last_message_at', { ascending: false })
-            .limit(20);
+            .limit(5);
 
         if (recent && recent.length > 0) {
             for (const contact of recent) {
+                if (!sock?.ws?.isOpen) break;
                 if (contact.jid.includes('@s.whatsapp.net')) {
-                    await sock.presenceSubscribe(contact.jid);
-                    await new Promise(r => setTimeout(r, 100));
+                    await sock.presenceSubscribe(contact.jid).catch(() => {});
+                    await new Promise(r => setTimeout(r, 500));
                 }
             }
         }
@@ -139,6 +230,9 @@ export const killSession = async (sessionId, { keepLock = false } = {}) => {
         } catch (e) {
             console.error(`Erro ao matar sessão: ${e.message}`);
         }
+        // Destrói caches TTL da sessão (evita vazamento de setInterval a cada reconexão)
+        session.msgRetryCounterCache?.destroy?.();
+        session.userDevicesCache?.destroy?.();
         sessions.delete(sessionId);
         clearSessionCache(sessionId); // 🔥 LIMPA A MEMÓRIA RAM 
         // Limpa cache de histórico para evitar dados parciais na reconexão
@@ -148,6 +242,8 @@ export const killSession = async (sessionId, { keepLock = false } = {}) => {
 
 // [NOVO] Monitoramento de Performance e Watchdog de Sessões (Auto-Reconexão Resiliente)
 setInterval(async () => {
+    if (watchdogRunning) return;
+    watchdogRunning = true;
     const activeSessions = sessions.size;
     const redis = getRedisClient();
     const redisStatus = redis ? redis.status : 'not_configured';
@@ -166,7 +262,7 @@ setInterval(async () => {
                 const lastUpdate = new Date(dbSess.updated_at).getTime();
 
                 // 🔴 [BLOQUEIO ANTI-BAN] Sessões banidas (401/403 - loggedOut) NUNCA são restauradas (Hard Rule §12.3)
-                if (bannedSessions.has(dbSess.session_id)) {
+                if (await isSessionBanned(dbSess.session_id)) {
                     continue;
                 }
 
@@ -223,6 +319,8 @@ setInterval(async () => {
         }
     } catch (e) {
         console.error(`❌ [WATCHDOG] Erro ao verificar sessões:`, e.message);
+    } finally {
+        watchdogRunning = false;
     }
 
     if (activeSessions > 0) {
@@ -233,15 +331,24 @@ setInterval(async () => {
 }, 45000); // A cada 45 segundos
 
 export const startSession = async (sessionId, companyId) => {
+    if (startingSessions.has(sessionId)) {
+        console.warn(`⏳ [CONNECTION] startSession já em andamento para ${sessionId}. Ignorando duplicata.`);
+        return sessions.get(sessionId)?.sock || null;
+    }
+
     const existing = sessions.get(sessionId);
     if (existing && existing.sock?.ws?.isOpen) {
         console.log(`⚡ [CONNECTION] Sessão ${sessionId} já está online. Ignorando restart.`);
         return existing.sock;
     }
 
+    startingSessions.add(sessionId);
+    clearReconnectTimer(sessionId);
+
     // 🛡️ [LOCK] Tenta adquirir a trava antes de iniciar
     const locked = await acquireLock(sessionId);
     if (!locked) {
+        startingSessions.delete(sessionId);
         console.warn(`🚫 [CONNECTION] Sessão ${sessionId} já está ativa em outra instância. Abortando.`);
         return null;
     }
@@ -260,7 +367,11 @@ export const startSession = async (sessionId, companyId) => {
         }
         const redis = getRedisClient();
 
-        console.log(`🔌 [CONNECTION] Iniciando sessão ${sessionId} (Baileys v7 | WA v${version ? version.join('.') : 'default'})`);
+        // Caches locais síncronos em RAM por sessão (padrão Evolution API — imune a quedas do Redis)
+        const msgRetryCounterCache = createTtlCache(10 * 60 * 1000, 1000);
+        const userDevicesCache = createTtlCache(10 * 60 * 1000, 1000);
+
+        console.log(`[INFO] [CONNECTION] Iniciando sessão ${sessionId} (Baileys v7 Evolution-Grade | WA v${version ? version.join('.') : 'default'})`);
 
         const sock = makeWASocket({
             ...(version ? { version } : {}),
@@ -272,41 +383,33 @@ export const startSession = async (sessionId, companyId) => {
             },
             // RESILIÊNCIA: Gerenciamento automático de sessões Signal degradadas pelo Baileys (§10.1)
             enableAutoSessionRecreation: true,
-            msgRetryCounterCache: redis ? {
-                get: async (key) => {
-                    const start = Date.now();
-                    const result = await redis.get(`retry:${sessionId}:${key}`);
-                    const duration = Date.now() - start;
-                    if (duration > 100) {
-                        console.warn(`⚠️ [PERF] Redis GET lento: ${duration}ms para chave ${key}`);
-                    }
-                    return result !== null && result !== undefined ? parseInt(result, 10) : undefined;
-                },
-                set: async (key, value) => {
-                    await redis.set(`retry:${sessionId}:${key}`, value, 'EX', 60 * 60 * 24); 
-                },
-                del: async (key) => {
-                    await redis.del(`retry:${sessionId}:${key}`);
-                },
-                flushAll: async () => {}
-            } : undefined,
-            // ANTI-BAN & BAILEYS v7 OFICIAL: Assinatura limpa (elimina status "Pendente" no celular)
+            // PADRÃO EVOLUTION API: Caches síncronos em RAM (evita Stream Errored (ack) e Bad MAC quando Redis oscila)
+            msgRetryCounterCache,
+            userDevicesCache,
+            cachedGroupMetadata: async (jid) => groupMetadataCache.get(jid),
+            // ANTI-BAN & BAILEYS v7 OFICIAL: Assinatura limpa
             browser: Browsers.macOS('Chrome'),
-            // REALTIME PURO: Desliga 100% o download de histórico antigo na origem (Baileys v7 transita direto para Online)
+            // REALTIME PURO: Desliga 100% o download de histórico antigo na origem
             syncFullHistory: false,
             shouldSyncHistoryMessage: () => false,
-            // ANTI-BAN: Comportamento humano — aparece online ao conectar (§2.1)
-            markOnlineOnConnect: true,
-            generateHighQualityLinkPreview: true,
-            defaultQueryTimeoutMs: 90000, 
-            // RESILIÊNCIA: Timeout de conexão para ambientes de nuvem (§2.1)
+            // PADRÃO EVOLUTION API 24/7: Não força presença 'available' contínua no boot (evita conflitos com celular e drops de stream)
+            markOnlineOnConnect: false,
+            emitOwnEvents: true,
+            generateHighQualityLinkPreview: false,
+            defaultQueryTimeoutMs: 60000,
+            // RESILIÊNCIA: Timeout e keep-alive otimizados para nuvem/Render
             connectTimeoutMs: 60000,
-            retryRequestDelayMs: 2500,
-            keepAliveIntervalMs: 30000, 
+            retryRequestDelayMs: 500,
+            keepAliveIntervalMs: 25000,
             shouldIgnoreJid: (jid) => isJidBroadcast(jid) || jid.includes('newsletter') || jid.includes('status@broadcast'),
             
             getMessage: async (key) => {
-                if (!key.id) return null;
+                if (!key?.id) return undefined;
+                // 1. Hot-path RAM (0.01ms — padrão Evolution API para retry instantâneo de Bad MAC)
+                const cachedProto = sentMessageStore.get(key.id);
+                if (cachedProto) return cachedProto;
+
+                // 2. Fallback Supabase caso seja mensagem anterior ao boot
                 try {
                     const { data: msg } = await supabase
                         .from('messages')
@@ -315,7 +418,7 @@ export const startSession = async (sessionId, companyId) => {
                         .eq('company_id', companyId)
                         .maybeSingle();
 
-                    if (!msg) return null;
+                    if (!msg) return undefined;
 
                     let messagePayload = {};
                     
@@ -347,15 +450,19 @@ export const startSession = async (sessionId, companyId) => {
                     }
 
                     return proto.Message.fromObject(messagePayload);
-                } catch (e) {
-                    return null;
+                } catch {
+                    return undefined;
                 }
             }
         });
 
-        sessions.set(sessionId, { sock, companyId });
+        sessions.set(sessionId, { sock, companyId, msgRetryCounterCache, userDevicesCache });
 
-        // 🛡️ [HEARTBEAT] Mantém a trava ativa enquanto a sessão existir
+        // 🛡️ [HEARTBEAT] Mantém a trava ativa enquanto a sessão existir (limpa anterior se houver para zero memory leak)
+        if (sessionLocks.has(sessionId)) {
+            clearInterval(sessionLocks.get(sessionId));
+            sessionLocks.delete(sessionId);
+        }
         const lockInterval = setInterval(() => renewLock(sessionId), 20000);
         sessionLocks.set(sessionId, lockInterval);
 
@@ -369,21 +476,35 @@ export const startSession = async (sessionId, companyId) => {
                 const statusCode = error?.output?.statusCode;
                 const errorMsg = error?.message || '';
 
-                console.log(`❌ [DESCONECTADO] ${sessionId}. Code: ${statusCode}. Msg: ${errorMsg}`);
-
-                resetHistoryState(sessionId);
-
                 const isCryptoError = errorMsg.includes('authenticate data') || errorMsg.includes('Signal') || errorMsg.includes('Bad MAC');
                 const isConflict = errorMsg.includes('Stream Errored (conflict)') || statusCode === 440 || statusCode === 515 || statusCode === 428;
                 const isLoggedOut = statusCode === DisconnectReason.loggedOut || statusCode === 403;
+
+                // Reclassificação correta de severidade para o Render
+                if (isLoggedOut) {
+                    console.error(`[CRITICAL] [BAILEYS DESCONECTADO] ${sessionId} — Logout definitivo (Code: ${statusCode}). Msg: ${errorMsg}`);
+                } else if (isCryptoError) {
+                    console.error(`[ERROR] [BAILEYS DESCONECTADO] ${sessionId} — Erro criptográfico (Code: ${statusCode}). Msg: ${errorMsg}`);
+                } else {
+                    console.warn(`[WARN] [BAILEYS DESCONECTADO] ${sessionId} — Queda transitória (Code: ${statusCode}). Msg: ${errorMsg}. Reconectando...`);
+                }
+
+                resetHistoryState(sessionId);
 
                 // [REPARO] Se for erro de criptografia mas não for logout real, tentamos apenas reconectar
                 // Deletar a sessão (deleteSession) obriga o usuário a ler o QR Code de novo.
                 if (isLoggedOut) {
                     Logger.fatal('baileys', `Sessão encerrada permanentemente (Logout — 401/403). Protegendo IP contra reconexão.`, { sessionId, statusCode, error: errorMsg }, companyId);
-                    // 🔴 [ANTI-BAN] Marca como banida ANTES de deletar para bloquear o Watchdog (Hard Rule §12.3)
+                    // 🔴 [ANTI-BAN] Marca como banida em RAM + Redis ANTES de deletar para bloquear o Watchdog (Hard Rule §12.3)
                     bannedSessions.add(sessionId);
+                    clearReconnectTimer(sessionId);
                     retries.delete(sessionId); // Zera retries para não tentar reconectar
+                    try {
+                        const redis = getRedisClient();
+                        if (redis && redis.status === 'ready') {
+                            await redis.set(`wa:banned:${sessionId}`, '1', 'EX', 86400);
+                        }
+                    } catch {}
                     await killSession(sessionId);
                     await deleteSessionData(sessionId, companyId);
                     return; 
@@ -470,6 +591,10 @@ export const startSession = async (sessionId, companyId) => {
                         }
 
                         if (groupsList.length > 0) {
+                            // Alimenta o cache em RAM de metadados de grupo (padrão Evolution API)
+                            for (const g of groupsList) {
+                                if (g?.id) groupMetadataCache.set(g.id, g);
+                            }
                             await handleGroupsUpsert(groupsList, companyId);
                             console.log(`👥 [GROUPS ${passLabel}] ${groupsList.length} grupos/comunidades sincronizados em bulk para ${sessionId}.`);
 
@@ -519,15 +644,22 @@ export const startSession = async (sessionId, companyId) => {
         Logger.fatal('baileys', `Falha crítica ao iniciar sessão`, { sessionId, error: error.message, stack: error.stack }, companyId);
         await releaseLock(sessionId).catch(() => {});
         handleReconnect(sessionId, companyId, 5000);
+    } finally {
+        startingSessions.delete(sessionId);
     }
 };
 
 const handleReconnect = (sessionId, companyId, extraDelay = 0) => {
+    if (bannedSessions.has(sessionId)) {
+        clearReconnectTimer(sessionId);
+        return;
+    }
     const attempt = (retries.get(sessionId) || 0) + 1;
     
     if (attempt > 20) {
         Logger.error('baileys', `Limite de tentativas de reconexão excedido. Parando.`, { sessionId }, companyId);
         retries.delete(sessionId);
+        clearReconnectTimer(sessionId);
         updateInstanceStatus(sessionId, companyId, { status: 'disconnected' });
         return;
     }
@@ -535,8 +667,14 @@ const handleReconnect = (sessionId, companyId, extraDelay = 0) => {
     retries.set(sessionId, attempt);
     const delayMs = Math.min(Math.pow(2, attempt) * 1000, 60000) + extraDelay;
     
+    clearReconnectTimer(sessionId);
     console.log(`♻️ [RETRY] Reconectando ${sessionId} em ${delayMs}ms (Tentativa ${attempt})...`);
-    setTimeout(() => startSession(sessionId, companyId), delayMs);
+    const timer = setTimeout(async () => {
+        reconnectTimers.delete(sessionId);
+        if (await isSessionBanned(sessionId)) return;
+        startSession(sessionId, companyId);
+    }, delayMs);
+    reconnectTimers.set(sessionId, timer);
 };
 
 export const generatePairingCode = async (sessionId, phone, force = false) => {
@@ -605,6 +743,12 @@ export const shutdownAllSessions = async () => {
 };
 
 export const deleteSession = async (sessionId, companyId) => {
+    clearReconnectTimer(sessionId);
+    bannedSessions.delete(sessionId);
+    try {
+        const redis = getRedisClient();
+        if (redis && redis.status === 'ready') await redis.del(`wa:banned:${sessionId}`);
+    } catch {}
     await killSession(sessionId);
     retries.delete(sessionId); 
     await deleteSessionData(sessionId, companyId);

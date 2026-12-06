@@ -140,11 +140,9 @@ const processMirrorJob = async ({
             ensureGroupMetadataAndPic(sock, jid, companyId).catch(() => {});
         }
         if (participantJid && !fromMe && pushName) {
-            // Participante de grupo: salva nome/push_name para exibir dentro do grupo,
-            // mas força last_message_at: null para JAMAIS poluir o Inbox privado!
-            await upsertContact(participantJid, companyId, pushName, null, false, null, false, null, {
-                last_message_at: null
-            });
+            // Participante de grupo: salva nome/push_name sem sobrescrever last_message_at
+            // (em INSERT novo o default do banco já é NULL; em UPDATE preserva conversas privadas ativas!)
+            await upsertContact(participantJid, companyId, pushName, null, false, null, false, null, {});
             if (isRealtime && fetchProfilePic && sock) {
                 refreshContactInfo(sock, participantJid, companyId, pushName).catch(() => {});
             }
@@ -156,39 +154,40 @@ const processMirrorJob = async ({
     if (!isGroup) {
         const myJid = sock ? normalizeJid(sock.user?.id) : null;
         if (isRealtime || createLead) {
-            await ensureLeadExists(jid, companyId, contactPushName, myJid);
+            leadId = await ensureLeadExists(jid, companyId, contactPushName, myJid);
             if ((isRealtime || fetchProfilePic) && sock) {
                 refreshContactInfo(sock, jid, companyId, contactPushName).catch(() => {});
             }
         }
 
-        const purePhone = jid.split('@')[0].replace(/\D/g, '');
-        let { data: lead } = await supabase
-            .from('leads')
-            .select('id')
-            .eq('phone', purePhone)
-            .eq('company_id', companyId)
-            .maybeSingle();
+        if (!leadId) {
+            const purePhone = jid.split('@')[0].replace(/\D/g, '');
+            const variants = [purePhone];
+            if (purePhone.startsWith('55') && purePhone.length === 13 && purePhone[4] === '9') {
+                variants.push(purePhone.slice(0, 4) + purePhone.slice(5));
+            } else if (purePhone.startsWith('55') && purePhone.length === 12) {
+                variants.push(purePhone.slice(0, 4) + '9' + purePhone.slice(4));
+            }
+            if (purePhone.startsWith('55') && purePhone.length > 10) {
+                variants.push(purePhone.substring(2));
+            }
 
-        if (!lead && purePhone.startsWith('55') && purePhone.length > 10) {
-            const { data: fallbackLead } = await supabase
+            const { data: lead } = await supabase
                 .from('leads')
                 .select('id')
-                .eq('phone', purePhone.substring(2))
                 .eq('company_id', companyId)
+                .in('phone', variants)
+                .limit(1)
                 .maybeSingle();
-            lead = fallbackLead;
+            leadId = lead?.id || null;
         }
 
-        if (lead) {
-            leadId = lead.id;
-            if (pauseLeadInDb) {
-                await supabase
-                    .from('leads')
-                    .update({ bot_status: 'paused', updated_at: new Date() })
-                    .eq('id', lead.id)
-                    .eq('company_id', companyId);
-            }
+        if (leadId && pauseLeadInDb) {
+            await supabase
+                .from('leads')
+                .update({ bot_status: 'paused', updated_at: new Date() })
+                .eq('id', leadId)
+                .eq('company_id', companyId);
         }
     }
 

@@ -34,12 +34,20 @@ const getOrCreateWancoraTrashFolder = async (drive) => {
     return createRes.data.id;
 };
 
+const assertSafeDriveId = (id) => {
+    const str = String(id || '').trim();
+    if (!str || !/^[a-zA-Z0-9_-]{1,128}$/.test(str)) {
+        throw new Error('Identificador de arquivo/pasta do Google Drive inválido.');
+    }
+    return str;
+};
+
 // --- BUSCA AO VIVO ---
 export const searchLiveFiles = async (companyId, query) => {
     const auth = await getAuthenticatedClient(companyId);
     const drive = google.drive({ version: 'v3', auth });
 
-    const safeQuery = query.replace(/'/g, "\\'");
+    const safeQuery = String(query || '').replace(/\\/g, '\\\\').replace(/'/g, "\\'");
     // Busca arquivos que NÃO estão na lixeira e que contêm o nome
     const q = `name contains '${safeQuery}' and trashed = false`;
     
@@ -57,8 +65,8 @@ export const listRemoteFolder = async (companyId, folderId = 'root') => {
     const auth = await getAuthenticatedClient(companyId);
     const drive = google.drive({ version: 'v3', auth });
 
-    // Se folderId for nulo ou undefined, usa root
-    const targetId = folderId || 'root';
+    // Valida folderId contra Drive Query Injection
+    const targetId = folderId ? assertSafeDriveId(folderId) : 'root';
 
     const q = `'${targetId}' in parents and trashed = false`;
     
@@ -268,42 +276,30 @@ export const removeFilesFromCache = async (companyId, fileIds) => {
 export const emptyTrash = async (companyId) => {
     const auth = await getAuthenticatedClient(companyId);
     const drive = google.drive({ version: 'v3', auth });
-    
-    const trashFolderId = await getOrCreateWancoraTrashFolder(drive);
-    
-    const q = `'${trashFolderId}' in parents and trashed = false`;
-    let res = await drive.files.list({ q, fields: 'files(id)' });
-    
-    for (const f of res.data.files) {
-        try {
-            await drive.files.delete({ fileId: f.id });
-        } catch (e) { }
-    }
-    
+    // Lixeira nativa do Google Drive (padronizada com deleteFiles -> trashed: true)
+    await drive.files.emptyTrash();
     return { success: true };
 };
 
 export const syncDriveFiles = async (companyId, folderId = null, isTrash = false) => {
     if (isTrash) {
-         // Para lixeira, sempre consultamos a API ao vivo
-         const auth = await getAuthenticatedClient(companyId);
-         const drive = google.drive({ version: 'v3', auth });
-         const trashFolderId = await getOrCreateWancoraTrashFolder(drive);
-         const q = `'${trashFolderId}' in parents and trashed = false`;
-         
-         const res = await drive.files.list({
+        // Lixeira nativa do Google Drive (trashed = true)
+        const auth = await getAuthenticatedClient(companyId);
+        const drive = google.drive({ version: 'v3', auth });
+        const q = `trashed = true`;
+        
+        const res = await drive.files.list({
             q: q,
             fields: 'files(id, name, mimeType, webViewLink, thumbnailLink, size, parents, createdTime, modifiedTime, shortcutDetails)',
             orderBy: 'folder,name',
             pageSize: 100
         });
         
-        // Mapeamento ROBUSTO para evitar crash no frontend
         const safeFiles = (res.data.files || []).map(f => ({
-            id: f.id, // ID local (usando o do Google na lixeira pois não está no banco)
+            id: f.id,
             google_id: f.id,
             name: f.name,
-            mime_type: f.mimeType || 'application/octet-stream', // Fallback seguro
+            mime_type: f.mimeType || 'application/octet-stream',
             web_view_link: f.webViewLink || '#',
             thumbnail_link: f.thumbnailLink || null,
             size: f.size ? parseInt(f.size) : 0,

@@ -86,7 +86,8 @@ const processReminders = async () => {
         }
 
         const now = new Date();
-        const tomorrow = new Date(now.getTime() + 24 * 60 * 60 * 1000);
+        // Janela de 7 dias para suportar regras de lembrete configuradas em 'days' (ex: 2 dias antes)
+        const reminderHorizon = new Date(now.getTime() + 7 * 24 * 60 * 60 * 1000);
 
         // ============================================================
         // FLUXO 1: CONFIRMAÇÕES PENDENTES (ON_BOOKING)
@@ -233,7 +234,7 @@ const processReminders = async () => {
             .eq('reminder_sent', false)
             .eq('send_notifications', true)
             .gte('start_time', now.toISOString())
-            .lte('start_time', tomorrow.toISOString());
+            .lte('start_time', reminderHorizon.toISOString());
 
         if (reminders && reminders.length > 0) {
             for (const app of reminders) {
@@ -275,27 +276,22 @@ const processReminders = async () => {
 
                 if (!config || !config.lead_notifications || recipients.length === 0) continue;
 
-                const leadReminders = config.lead_notifications.filter(n => n.type === 'before_event' && n.active);
-                // Bloqueia Lembretes para Leads se a origem não for a página pública (Regra do Cliente)
-                if (leadReminders.length === 0 || app.origin !== 'public_link') continue;
+                const leadReminders = (config.lead_notifications || []).filter(n => n.type === 'before_event' && n.active);
+                const adminReminders = (config.admin_notifications || []).filter(n => n.type === 'before_event' && n.active);
+                // Lembretes before_event liberados para eventos internos, IA, fluxo e link público (quando houver destinatário)
+                if (leadReminders.length === 0 && adminReminders.length === 0) continue;
 
-                // 🧠 STATE BAG: Lê quais IDs de regra já foram disparados neste agendamento.
-                // Persiste em custom_notification_config._sent_rule_ids (array de strings).
-                // Se o appointment tem config própria, enriquecemos ela. Se não, criamos uma estrutura mínima.
                 const stateConfig = app.custom_notification_config || {};
                 const sentRuleIds = new Set(stateConfig._sent_rule_ids || []);
 
                 const appTime = new Date(app.start_time).getTime();
                 const timeUntil = appTime - now.getTime();
-                const margin = 2 * 60 * 1000;
+                if (timeUntil <= 0) continue;
 
                 let firedAnyRuleThisCycle = false;
 
                 for (const rule of leadReminders) {
-                    // Cada regra DEVE ter um ID único. Se não tiver, usamos o índice como fallback.
                     const ruleId = rule.id || `rule_${rule.type}_${rule.time_amount}_${rule.time_unit}`;
-
-                    // Pula regras já disparadas anteriormente
                     if (sentRuleIds.has(ruleId)) continue;
 
                     let ruleTimeMs = 0;
@@ -304,10 +300,11 @@ const processReminders = async () => {
                     else if (rule.time_unit === 'hours')   ruleTimeMs = amount * 60 * 60 * 1000;
                     else if (rule.time_unit === 'days')    ruleTimeMs = amount * 24 * 60 * 60 * 1000;
 
-                    if (timeUntil <= ruleTimeMs && timeUntil > (ruleTimeMs - margin)) {
+                    if (ruleTimeMs > 0 && timeUntil <= ruleTimeMs) {
                         const sessionId = await resolveSession(app.company_id, config.sending_session_id);
                         if (!sessionId) continue;
 
+                        let sentCount = 0;
                         for (const r of recipients) {
                             const leadPhone = cleanPhone(r.phone);
                             if (!leadPhone) continue;
@@ -322,28 +319,67 @@ const processReminders = async () => {
                                     content: msg,
                                     companyId: app.company_id
                                 });
+                                sentCount++;
                                 await new Promise(res => setTimeout(res, Math.random() * 2000 + 1000));
                             } catch (sendError) {
                                 console.error(`❌ [Agenda] Falha envio lembrete ${leadPhone}:`, sendError.message);
                             }
                         }
 
-                        // Registra esta regra como disparada no state bag
-                        sentRuleIds.add(ruleId);
-                        firedAnyRuleThisCycle = true;
+                        if (sentCount > 0) {
+                            sentRuleIds.add(ruleId);
+                            firedAnyRuleThisCycle = true;
 
-                        if (app.leads?.id) {
-                            await supabase.from('lead_activities').insert({
-                                company_id: app.company_id,
-                                lead_id: app.leads.id,
-                                type: 'log',
-                                content: `⏰ Lembrete automático enviado para ${recipients.length} participante(s) [Regra: ${amount} ${rule.time_unit} antes].`,
-                                created_by: app.user_id,
-                                created_at: new Date()
-                            });
+                            if (app.leads?.id) {
+                                await supabase.from('lead_activities').insert({
+                                    company_id: app.company_id,
+                                    lead_id: app.leads.id,
+                                    type: 'log',
+                                    content: `⏰ Lembrete automático enviado para ${sentCount} participante(s) [Regra: ${amount} ${rule.time_unit} antes].`,
+                                    created_by: app.user_id,
+                                    created_at: new Date()
+                                });
+                            }
+
+                            console.log(`✅ [Agenda] Regra "${ruleId}" disparada para appointment ${app.id}.`);
                         }
+                    }
+                }
 
-                        console.log(`✅ [Agenda] Regra "${ruleId}" disparada para appointment ${app.id}.`);
+                // Lembretes before_event para o Admin
+                if (adminReminders.length > 0 && config.admin_phone) {
+                    const adminPhone = cleanPhone(config.admin_phone);
+                    if (adminPhone) {
+                        for (const rule of adminReminders) {
+                            const ruleId = `admin_${rule.id || `${rule.time_amount}_${rule.time_unit}`}`;
+                            if (sentRuleIds.has(ruleId)) continue;
+
+                            let ruleTimeMs = 0;
+                            const amount = Number(rule.time_amount);
+                            if (rule.time_unit === 'minutes') ruleTimeMs = amount * 60 * 1000;
+                            else if (rule.time_unit === 'hours')   ruleTimeMs = amount * 60 * 60 * 1000;
+                            else if (rule.time_unit === 'days')    ruleTimeMs = amount * 24 * 60 * 60 * 1000;
+
+                            if (ruleTimeMs > 0 && timeUntil <= ruleTimeMs) {
+                                const sessionId = await resolveSession(app.company_id, config.sending_session_id);
+                                if (!sessionId) continue;
+                                const mainLeadName = app.leads?.name || recipients[0]?.name || 'Cliente';
+                                const msg = formatMessage(rule.template, app, ruleData, mainLeadName, app.leads?.phone || '');
+                                try {
+                                    await sendMessage({
+                                        sessionId,
+                                        to: `${adminPhone}@s.whatsapp.net`,
+                                        type: 'text',
+                                        content: msg,
+                                        companyId: app.company_id
+                                    });
+                                    sentRuleIds.add(ruleId);
+                                    firedAnyRuleThisCycle = true;
+                                } catch (sendError) {
+                                    console.error(`❌ [Agenda] Falha lembrete admin:`, sendError.message);
+                                }
+                            }
+                        }
                     }
                 }
 

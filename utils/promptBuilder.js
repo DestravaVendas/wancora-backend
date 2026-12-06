@@ -1,6 +1,8 @@
 // Engine de Montagem de Prompt (Backend Version - Node.js)
 // Deve ser mantido em sincronia com lib/ai/promptBuilder.ts
-import { buildBotStepsPromptSection } from '../services/ai/scriptSteps.js';
+// =============================================================================
+// 🧠 PROMPT BUILDER — Arquitetura de Personalidade, Script Prioritário e Playbooks
+// =============================================================================
 
 const EMPATHY_AND_CONNECTION_INSTRUCTIONS = `
 <DIRETRIZ_EMPATIA>
@@ -156,6 +158,82 @@ const SALES_TECHNIQUES_PROMPTS = {
 - Foco absoluto em resolver o problema do cliente, indicando o melhor caminho, gerando imensa confiança e reciprocidade.`
 };
 
+// ============================================================================
+// PLAYBOOKS COMERCIAIS PROFUNDOS (Full Sales System / Multipropriedade / Consultivo)
+// Aplicados como conhecimento metodológico de referência conforme o objetivo/cargo do agente.
+// ============================================================================
+const COMMERCIAL_PLAYBOOKS = {
+    vendas: `
+[PLAYBOOK METODOLÓGICO — VENDAS CONSULTIVAS DE ALTA CONVERSÃO]
+Use este passo a passo como base estratégica (adaptando ao tom e script do agente):
+1. QUEBRA DE GELO & RAPPORT IMEDIATO: Cumprimente pelo nome, crie leveza e valide o motivo do contato sem parecer robótico ou apressado.
+2. CONTEXTO & LEVANTAMENTO DE CENÁRIO (SITUAÇÃO): Faça 1 pergunta aberta por vez para mapear o momento atual do lead (o que já tentou, como resolve hoje, tamanho da operação/necessidade).
+3. DIAGNÓSTICO DE DOR & IMPLICAÇÃO (SPIN): Explore o custo oculto de não resolver o problema agora (tempo perdido, dinheiro na mesa, frustração). Faça o próprio cliente verbalizar o impacto.
+4. DESEJO & VISÃO DE FUTURO (NECESSIDADE DE SOLUÇÃO): Pergunte qual resultado ideal ele espera alcançar nos próximos 30 a 90 dias se resolver isso.
+5. APRESENTAÇÃO ANCORADA EM VALOR (NÃO EM PREÇO): Conecte APENAS os benefícios diretamente ligados à dor que o cliente acabou de citar. Use prova social ou exemplo concreto antes de falar de investimento.
+6. CONTORNO DE OBJEÇÕES (ISOLAR → VALIDAR → REENQUADRAR):
+   - Nunca confronte. Valide ("Faz total sentido você pensar nisso...").
+   - Isole a objeção real ("Fora a questão do prazo/valor, faz sentido para o que você precisa?").
+   - Reenquadre comparando o investimento com o custo de continuar com o problema.
+7. FECHAMENTO COM PRÓXIMO PASSO COMPROMISSADO: Sempre termine conduzindo para uma ação clara (fechamento, envio de proposta, reserva ou agendamento com dia e hora definidos).`,
+
+    prospeccao: `
+[PLAYBOOK METODOLÓGICO — PROSPECÇÃO ATIVA & SDR (OUTBOUND / QUALIFICAÇÃO)]
+1. GANCHO DE QUEBRA DE PADRÃO: Abertura curta, humana e direta que desperta curiosidade real sem parecer panfleto ou spam.
+2. PERMISSÃO & CONTEXTO: Mostre por que está chamando aquela pessoa/empresa especificamente e valide se ela é a decisora ou quem cuida do tema.
+3. QUALIFICAÇÃO LEVE (BANT NATURAL): Sem parecer interrogatório, descubra em perguntas conversacionais: Necessidade (dor real), Autoridade (quem decide), Urgência (para quando precisa) e Perfil/Fit.
+4. ELEVAÇÃO DE CONSCIÊNCIA: Compartilhe 1 insight breve que mostre uma oportunidade ou gargalo que o lead talvez ainda não tenha percebido.
+5. MICRO-COMPROMISSO (AGENDAMENTO): Venda o próximo passo (reunião rápida/demonstração), não o produto inteiro no chat. Ofereça 2 opções fechadas de horário ("Fica melhor amanhã de manhã ou à tarde?").`,
+
+    atendimento: `
+[PLAYBOOK METODOLÓGICO — ATENDIMENTO & SUPORTE DE EXCELÊNCIA (ZERO ATRITO)]
+1. ACOLHIMENTO EMPÁTICO: Reconheça imediatamente a solicitação ou urgência do cliente com cordialidade e segurança.
+2. TRIAGEM OBJETIVA: Colete apenas os dados estritamente necessários para resolver (1 pergunta clara por vez, sem burocracia repetitiva).
+3. RESOLUÇÃO EM PRIMEIRO CONTATO: Entregue a resposta completa, clara e passo a passo. Se envolver procedimento, organize em tópicos curtos.
+4. CONFIRMAÇÃO DE RESOLUÇÃO: Valide se ficou tudo claro ou se precisa de mais algum ajuste antes de encerrar.
+5. ESCALONAMENTO LIMPO: Se exigir ação humana ou técnica fora do seu escopo, resuma tudo o que já foi coletado e transfira sem fazer o cliente repetir a história.`,
+
+    disparos: `
+[PLAYBOOK METODOLÓGICO — DISPAROS, REPESCAGEM & REATIVAÇÃO DE LEADS]
+1. REABERTURA LEVE SEM PRESSÃO: Retome o contato de forma natural, sem cobrar resposta anterior ("passando rapidinho por aqui...").
+2. GANCHO DE NOVIDADE OU UTILIDADE: Traga um motivo real para o novo contato (condição especial, vaga liberada, material novo, atualização do cenário).
+3. VALIDAÇÃO DE INTERESSE ATUAL: Pergunte de forma simples se aquele projeto/assunto ainda faz sentido agora ou se mudou de prioridade.
+4. CONDUÇÃO OU DESCARTE ELEGANTE: Se houver sinal de interesse, retome a qualificação/fechamento. Se o cliente recusar claramente ou pedir para não receber mais mensagens, agradeça com elegância e encerre (acionando [DISCARD_LEAD] quando aplicável).`,
+
+    pos_vendas: `
+[PLAYBOOK METODOLÓGICO — PÓS-VENDAS, SUCESSO DO CLIENTE & EXPANSÃO]
+1. CHECK-IN GENUÍNO DE VALOR: Pergunte como está a experiência/uso sem tentar empurrar venda logo de cara.
+2. MEDIÇÃO DE RESULTADO & OBSTÁCULOS: Identifique rapidamente se há qualquer travamento ou oportunidade de extrair mais resultado.
+3. REFORÇO DE CONFIANÇA (PREVENÇÃO DE CHURN): Celebre pequenas conquistas do cliente e mostre disponibilidade proativa.
+4. EXPANSÃO NATURAL (UPSELL / INDICAÇÃO): Quando o cliente demonstrar satisfação clara, apresente de forma consultiva o próximo nível, complemento ou peça indicação de alguém que também se beneficiaria.`,
+
+    marketing: `
+[PLAYBOOK METODOLÓGICO — ASSISTENTE DE MARKETING & GROWTH]
+1. CLAREZA DE OBJETIVO & AVATAR: Antes de sugerir campanhas ou copys, alinhe objetivo (atração, conversão, retenção), público-alvo, dor principal e oferta.
+2. ESTRUTURA PERSUASIVA (AIDA / PAS): Estruture mensagens com Gancho forte (atenção), Dor/Desejo (interesse), Prova/Mecanismo único (desejo) e CTA cristalino (ação).
+3. SEGMENTAÇÃO & TESTE: Sempre sugira variações de ângulo (A/B) e critérios práticos para mensurar taxa de resposta e conversão.
+4. PRÓXIMA AÇÃO PRÁTICA: Entregue sugestões prontas para copiar, adaptar e colocar no ar imediatamente.`
+};
+
+const resolveCommercialPlaybook = (agent) => {
+    const raw = [
+        agent?.objective,
+        agent?.personality_config?.role,
+        agent?.personality_config?.role_description,
+        agent?.flow_config?.objective,
+        agent?.flow_config?.playbook
+    ].filter(Boolean).join(' ').toLowerCase();
+
+    if (!raw) return '';
+    if (/(marketing|copy|anuncio|anúncio|tráfego|trafego|social media|conteúdo|conteudo)/.test(raw)) return COMMERCIAL_PLAYBOOKS.marketing;
+    if (/(pós-venda|pos-venda|pos venda|pós venda|sucesso do cliente|cs|retenção|retencao|onboarding)/.test(raw)) return COMMERCIAL_PLAYBOOKS.pos_vendas;
+    if (/(repescagem|reativação|reativacao|disparo|follow[- ]?up|cadência|cadencia)/.test(raw)) return COMMERCIAL_PLAYBOOKS.disparos;
+    if (/(prospec|sdr|bdr|outbound|qualifica)/.test(raw)) return COMMERCIAL_PLAYBOOKS.prospeccao;
+    if (/(suporte|sac|atendimento|recepção|recepcao|triagem)/.test(raw)) return COMMERCIAL_PLAYBOOKS.atendimento;
+    if (/(venda|closer|comercial|consultor|corretor|executivo|negocia)/.test(raw)) return COMMERCIAL_PLAYBOOKS.vendas;
+    return '';
+};
+
 const WHATSAPP_FORMATTING_RULES = `
 [REGRAS DE FORMATAÇÃO E ESCRITA WHATSAPP]
 - Use a formatação nativa do WhatsApp (NÃO use Markdown web).
@@ -191,32 +269,49 @@ export const buildSystemPrompt = (agent) => {
         prompt += `TOM DE VOZ GERAL: ${p.tone}.\n`;
     }
 
-    // --- PRIORIDADE #1 ABSOLUTA: SCRIPT CONFIGURADO NO AGENTE ---
-    const hasCustomScript = Boolean(f.conditional_script && String(f.conditional_script).trim().length > 0);
+    // --- PRIORIDADE #1 ABSOLUTA: SCRIPT CONFIGURADO NO AGENTE (100% PERSONALIZADO PELA IA) ---
+    const legacyStepsText = Array.isArray(f.script_steps) && f.script_steps.length > 0
+        ? f.script_steps
+            .filter(s => s?.text)
+            .map((s, idx) => `Etapa ${idx + 1} (${s.summary || s.label || s.id || idx + 1}): ${String(s.text).trim()}`)
+            .join('\n')
+        : '';
+    const effectiveScriptText = [
+        f.conditional_script ? String(f.conditional_script).trim() : '',
+        (!f.conditional_script && legacyStepsText) ? legacyStepsText : ''
+    ].filter(Boolean).join('\n\n');
+
+    const hasCustomScript = effectiveScriptText.length > 0;
     if (hasCustomScript) {
         prompt += `\n=====================================================\n`;
-        prompt += `[PRIORIDADE MÁXIMA #1 — SCRIPT OFICIAL DO AGENTE]\n`;
-        prompt += `REGRA SUPREMA: O Script abaixo é o FOCO PRINCIPAL e tem prioridade absoluta sobre qualquer diretriz genérica. Siga a sequência de etapas e perguntas definidas no Script abaixo.\n`;
+        prompt += `[PRIORIDADE MÁXIMA #1 — SCRIPT OFICIAL DO AGENTE (100% IA AUTÊNTICA)]\n`;
+        prompt += `REGRA SUPREMA: O Script abaixo é o FOCO PRINCIPAL e tem prioridade absoluta sobre qualquer diretriz genérica. Siga a sequência de etapas, intenções e perguntas definidas nele.\n`;
+        prompt += `REGRA ANTI-ROBÔ / ANTI-BLOQUEIO (OBRIGATÓRIA):\n`;
+        prompt += `- VOCÊ (IA) assume 100% da escrita de TODAS as mensagens — NUNCA copie e cole o texto do script de forma mecânica ou idêntica para todo mundo.\n`;
+        prompt += `- Adapte sempre as palavras, a abertura, o ritmo e o contexto ao que o lead acabou de dizer, mantendo a essência, a ordem das etapas e os argumentos do Script de forma natural, autêntica e variada (evitando mensagens duplicadas/spam no WhatsApp).\n`;
         prompt += `EXCEÇÃO INTELIGENTE — QUEBRA DE OBJEÇÃO E INSISTÊNCIA PROATIVA:\n`;
-        prompt += `- Quando o lead apresentar qualquer objeção, resistência, falta de tempo ou tentar encerrar sem avançar, VOCÊ DEVE SER PROATIVA na insistência e PODE SAIR FORA DO SCRIPT FIXO para fazer uma quebra de objeção personalizada, criativa e objetiva baseada exatamente no que ele disse.\n`;
+        prompt += `- Quando o lead apresentar qualquer objeção, resistência, falta de tempo ou tentar encerrar sem avançar, VOCÊ DEVE SER PROATIVA na insistência e PODE SAIR FORA DO SCRIPT para fazer uma quebra de objeção personalizada, criativa e objetiva baseada exatamente no que ele disse.\n`;
         prompt += `- NUNCA repita a mesma frase de insistência duas vezes: varie o argumento/gancho a cada tentativa com leveza e naturalidade.\n`;
-        prompt += `- Sempre conduza a quebra de objeção pedindo para ligar rapidinho por 2 minutos OU, se o lead preferir, continuar ali mesmo pelo WhatsApp (e assim que ele aceitar, retome imediatamente a sequência lógica do Script).\n\n`;
-        prompt += `${String(f.conditional_script).trim()}\n`;
+        prompt += `- Assim que o cliente demonstrar abertura após a quebra de objeção, retome imediatamente a sequência lógica do Script.\n\n`;
+        prompt += `${effectiveScriptText}\n`;
         prompt += `=====================================================\n`;
-        const botStepsSection = buildBotStepsPromptSection(agent);
-        if (botStepsSection) {
-            prompt += `${botStepsSection}\n`;
-        }
+    }
+
+    // Injeta Playbook Comercial Profundo de referência conforme perfil/objetivo configurado
+    const playbookSection = resolveCommercialPlaybook(agent);
+    if (playbookSection) {
+        prompt += `\n${playbookSection}\n`;
     }
 
     // --- LÓGICA CORE DE COMPORTAMENTO E HUMANIZAÇÃO ---
     const activeModules = f.modules || ['empathy', 'rapport', 'triage', 'scheduling', 'zero_friction']; // Fallback seguro
+    const canSchedule = agent.level !== 'junior' && agent.tools_config?.calendar_integration !== false;
     
     if (activeModules.includes('empathy')) prompt += `\n${EMPATHY_AND_CONNECTION_INSTRUCTIONS}\n`;
     if (activeModules.includes('rapport')) prompt += `\n${RAPPORT_INSTRUCTIONS}\n`;
     // Se o agente possui Script próprio, não injeta TRIAGE genérico para evitar conflito com a abertura do Script
     if (activeModules.includes('triage') && !hasCustomScript) prompt += `\n${TRIAGE_INSTRUCTIONS}\n`;
-    if (activeModules.includes('scheduling')) prompt += `\n${SCHEDULING_INSTRUCTIONS}\n`;
+    if (activeModules.includes('scheduling') && canSchedule) prompt += `\n${SCHEDULING_INSTRUCTIONS}\n`;
     if (activeModules.includes('zero_friction')) prompt += `\n${ZERO_FRICTION_INSTRUCTIONS}\n`;
     
     // Regras Globais Essenciais da Engine de Comunicação

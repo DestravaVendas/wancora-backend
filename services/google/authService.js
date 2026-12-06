@@ -144,17 +144,23 @@ export const getAuthenticatedClient = async (companyId) => {
         token_type: config.token_type
     });
 
-    // Interceptor para salvar novo access_token se houver refresh automático
+    // Interceptor para salvar novo access_token (e rotação de refresh_token) com proteção try/catch
     oauth2Client.on('tokens', async (tokens) => {
-        if (tokens.access_token) {
-            console.log(`🔄 [GOOGLE] Token renovado para ${companyId}`);
-            await supabase.from('integrations_google')
-                .update({
-                    access_token: tokens.access_token,
-                    expiry_date: tokens.expiry_date,
-                    updated_at: new Date()
-                })
-                .eq('company_id', companyId);
+        try {
+            if (tokens.access_token || tokens.refresh_token) {
+                console.log(`🔄 [GOOGLE] Token renovado para ${companyId}`);
+                const updatePayload = {
+                    updated_at: new Date(),
+                    ...(tokens.access_token ? { access_token: tokens.access_token } : {}),
+                    ...(tokens.refresh_token ? { refresh_token: tokens.refresh_token } : {}),
+                    ...(tokens.expiry_date ? { expiry_date: tokens.expiry_date } : {}),
+                };
+                await supabase.from('integrations_google')
+                    .update(updatePayload)
+                    .eq('company_id', companyId);
+            }
+        } catch (err) {
+            console.error(`❌ [GOOGLE] Erro ao persistir token renovado (${companyId}):`, err?.message || err);
         }
     });
 

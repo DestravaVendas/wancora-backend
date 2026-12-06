@@ -4,7 +4,7 @@ import crypto from 'crypto';
 import { createClient } from "@supabase/supabase-js";
 import http from 'http';
 import https from 'https';
-import { assertSafeExternalUrl } from '../../utils/urlGuard.js';
+import { assertSafeExternalUrlWithDns } from '../../utils/urlGuard.js';
 
 const httpAgent = new http.Agent({ keepAlive: true });
 const httpsAgent = new https.Agent({ keepAlive: true });
@@ -61,20 +61,21 @@ export const dispatchWebhook = async (url, event, data, instanceId) => {
     }
 
     try {
-        // Proteção anti-SSRF antes de disparar requisição externa
-        assertSafeExternalUrl(url);
+        // Proteção anti-SSRF com resolução DNS antes de disparar requisição externa
+        await assertSafeExternalUrlWithDns(url);
 
-        // Envia o body já serializado (string) para garantir consistência com a assinatura
-        // Timeout curto (3s) para não travar o processamento do Baileys
+        // Envia o body já serializado (string) sem seguir redirects (evita bypass 302 -> metadata)
         const res = await axios.post(url, payloadString, { 
             headers, 
             timeout: 3000,
-            maxRedirects: 2,
+            maxRedirects: 0,
+            maxContentLength: 1024 * 1024,
             httpAgent,
             httpsAgent
         });
         status = res.status;
-        responseBody = JSON.stringify(res.data).substring(0, 1000); // Trunca para economizar espaço
+        const serializedRes = res.data === undefined ? '' : (typeof res.data === 'string' ? res.data : JSON.stringify(res.data));
+        responseBody = serializedRes.substring(0, 1000);
 
     } catch (error) {
         status = error.response ? error.response.status : 500;

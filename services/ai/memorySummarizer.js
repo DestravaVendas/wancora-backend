@@ -1,7 +1,9 @@
 import { aiStateStore } from './aiStateStore.js';
+import { callFallbackLLM } from './llmFallback.js';
 
 const SUMMARY_MODEL = 'gemini-3.5-flash-lite';
 const FALLBACK_MODEL = 'gemini-3.1-flash-lite';
+let lastMemoryWarnLog = 0;
 
 /**
  * Atualiza de forma assíncrona (fire-and-forget) o resumo ultracurto do lead
@@ -49,8 +51,20 @@ export const updateLeadMemoryAsync = (aiClient, {
                 });
                 rawText = res?.text;
             } catch (fallbackErr) {
-                console.warn(`⚠️ [MEMORY] Falha ao resumir memória de ${contactKey}:`, fallbackErr.message);
-                return;
+                // 🛡️ CAMADA 3: Tenta provedor OpenAI-compatible antes de adiar o resumo
+                const l3 = await callFallbackLLM({ prompt, temperature: 0.2, maxTokens: 200 });
+                if (l3?.text) {
+                    rawText = l3.text;
+                } else {
+                    const now = Date.now();
+                    const errMsg = fallbackErr?.message || String(fallbackErr);
+                    const isTransient = errMsg.includes('503') || errMsg.includes('UNAVAILABLE') || errMsg.includes('429') || errMsg.includes('RESOURCE_EXHAUSTED');
+                    if (!isTransient || now - lastMemoryWarnLog > 60000) {
+                        lastMemoryWarnLog = now;
+                        console.warn(`[WARN] [MEMORY] Resumo de memória adiado para ${contactKey} (${isTransient ? 'Gemini 503/429 transitório' : errMsg.slice(0, 140)}).`);
+                    }
+                    return;
+                }
             }
         }
 

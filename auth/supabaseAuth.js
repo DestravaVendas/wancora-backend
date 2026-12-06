@@ -58,6 +58,21 @@ const fixBuffer = (data, type = null) => {
 // 🔥 MEMÓRIA RAM GLOBAL PARA AS CHAVES: O Fim do Bad MAC
 // Evita que o Baileys fique travado esperando o Supabase responder pela rede.
 const sessionCaches = new Map();
+// Controle de rate-limit de logs e sessões deletadas (evita flood de fetch failed e FK 23503)
+const deletedAuthSessions = new Set();
+const authErrLogThrottle = new Map();
+const pendingCriticalBuffers = new Map(); // sessionId -> Map<`${type}:${id}`, { type, id, value }>
+const pendingCriticalTimers = new Map();
+
+const logAuthThrottled = (sessionId, level, msg) => {
+    const key = `${sessionId}:${level}`;
+    const now = Date.now();
+    const last = authErrLogThrottle.get(key) || 0;
+    if (now - last < 30000) return;
+    authErrLogThrottle.set(key, now);
+    if (level === 'ERROR') console.error(`[ERROR] [AUTH] ${msg}`);
+    else console.warn(`[WARN] [AUTH] ${msg}`);
+};
 
 const getSessionCache = (sessionId) => {
     if (!sessionCaches.has(sessionId)) {
@@ -73,6 +88,7 @@ const getSessionCache = (sessionId) => {
 
 // Função que roda no fundo para salvar no banco de dados em lotes
 const flushToDB = async (sessionId) => {
+    if (deletedAuthSessions.has(sessionId)) return;
     const cache = sessionCaches.get(sessionId);
     if (!cache || cache.isFlushing || cache.writes.size === 0) return;
     
@@ -143,22 +159,23 @@ const flushToDB = async (sessionId) => {
             }
         }
     } catch (e) {
-        console.error(`❌ [AUTH DB] Erro no Lote da sessão ${sessionId}:`, e.message);
-        
-        // 🛡️ PROTEÇÃO CONTRA SESSÃO FANTASMA (vácuo)
-        // Se a instância foi deletada do Supabase, ele recusa as novas chaves com erro de foreign key.
-        // Se isso acontecer, matamos a sessão imediatamente na memória para não desincronizar silenciosamente.
-        if (e.message && (e.message.includes('foreign key constraint') || e.message.includes('violates foreign key'))) {
-            console.error(`💀 [AUTH DB] Instância ${sessionId} não existe mais no banco. Destruindo Sessão Zumbi em Memória!`);
+        const errMsg = e?.message || String(e);
+        const isFkDeleted = e?.code === '23503' || errMsg.includes('foreign key constraint') || errMsg.includes('violates foreign key') || errMsg.includes('fk_baileys_auth_instances');
+
+        if (isFkDeleted) {
+            deletedAuthSessions.add(sessionId);
+            clearSessionCache(sessionId);
+            logAuthThrottled(sessionId, 'WARN', `Instância ${sessionId} não existe mais no banco (FK 23503). Destruindo Sessão Zumbi.`);
             import('../services/baileys/connection.js')
-                .then(({ killSession }) => {
-                    killSession(sessionId);
-                })
-                .catch(err => console.error('Erro ao importar killSession:', err));
+                .then(({ killSession }) => killSession(sessionId))
+                .catch(() => {});
+            return; // NÃO devolve chaves para a fila nem reagenda retry!
         }
 
-        // Em caso de erro, devolve as chaves para a fila de escrita para tentar novamente
-        // (apenas se não foram sobrescritas por novas escritas durante o flush)
+        const isTransientNet = errMsg.includes('fetch failed') || errMsg.includes('ECONNRESET') || errMsg.includes('ETIMEDOUT');
+        logAuthThrottled(sessionId, isTransientNet ? 'WARN' : 'ERROR', `Erro no lote da sessão ${sessionId}: ${errMsg}`);
+
+        // Em caso de erro transitório, devolve as chaves para a fila de escrita para tentar novamente
         for (const [k, v] of currentWrites.entries()) {
             if (!cache.writes.has(k)) {
                 cache.writes.set(k, v);
@@ -166,15 +183,22 @@ const flushToDB = async (sessionId) => {
         }
     } finally {
         cache.isFlushing = false;
-        if (cache.writes.size > 0) {
-            setTimeout(() => flushToDB(sessionId), 500);
+        if (!deletedAuthSessions.has(sessionId) && cache.writes.size > 0) {
+            setTimeout(() => flushToDB(sessionId), 1000);
         }
     }
 };
 
 // Exportada para limpar a memória quando o bot desconecta
 export const clearSessionCache = (sessionId) => {
+    const cache = sessionCaches.get(sessionId);
+    if (cache?.flushTimer) clearTimeout(cache.flushTimer);
     sessionCaches.delete(sessionId);
+
+    const critTimer = pendingCriticalTimers.get(sessionId);
+    if (critTimer) clearTimeout(critTimer);
+    pendingCriticalTimers.delete(sessionId);
+    pendingCriticalBuffers.delete(sessionId);
 };
 
 // =============================================================================
@@ -202,60 +226,102 @@ const CRITICAL_KEY_TYPES = new Set([
  * @param {Array<{type:string, id:string, value:*}>} criticalWrites
  */
 const flushCriticalToDB = async (sessionId, criticalWrites) => {
-    try {
-        const rowsToUpsert = criticalWrites
-            .map(({ type, id, value }) => {
-                const stringified = JSON.stringify(value, BufferJSON.replacer);
-                const payload     = JSON.parse(stringified);
-                if (!isValidPayload(payload)) return null;
-                return {
-                    session_id: sessionId,
-                    data_type:  type,
-                    key_id:     id,
-                    payload:    payload,
-                    updated_at: new Date()
-                };
-            })
-            .filter(Boolean);
+    if (deletedAuthSessions.has(sessionId)) return;
 
-        if (rowsToUpsert.length === 0) return;
-
-        const { error } = await supabase
-            .from('baileys_auth_state')
-            .upsert(rowsToUpsert, {
-                onConflict:        'session_id,data_type,key_id',
-                ignoreDuplicates:  false
-            });
-
-        if (error) {
-            // Não lança — o flushToDB de 500ms age como backup
-            console.error(`❌ [AUTH CRITICAL] Flush crítico falhou para ${sessionId}:`, error.message);
-        }
-    } catch (e) {
-        console.error(`❌ [AUTH CRITICAL] Exceção no flush crítico (${sessionId}):`, e.message);
+    // Coalesce: agrupa múltiplos writes do mesmo ratchet em 1 único batch a cada 150ms
+    let buf = pendingCriticalBuffers.get(sessionId);
+    if (!buf) {
+        buf = new Map();
+        pendingCriticalBuffers.set(sessionId, buf);
     }
+    for (const item of criticalWrites) {
+        buf.set(`${item.type}:${item.id}`, item);
+    }
+
+    if (pendingCriticalTimers.has(sessionId)) return;
+
+    const timer = setTimeout(async () => {
+        pendingCriticalTimers.delete(sessionId);
+        const batchMap = pendingCriticalBuffers.get(sessionId);
+        pendingCriticalBuffers.delete(sessionId);
+        if (!batchMap || batchMap.size === 0 || deletedAuthSessions.has(sessionId)) return;
+
+        try {
+            const rowsToUpsert = Array.from(batchMap.values())
+                .map(({ type, id, value }) => {
+                    const stringified = JSON.stringify(value, BufferJSON.replacer);
+                    const payload     = JSON.parse(stringified);
+                    if (!isValidPayload(payload)) return null;
+                    return {
+                        session_id: sessionId,
+                        data_type:  type,
+                        key_id:     id,
+                        payload:    payload,
+                        updated_at: new Date()
+                    };
+                })
+                .filter(Boolean);
+
+            if (rowsToUpsert.length === 0) return;
+
+            const { error } = await supabase
+                .from('baileys_auth_state')
+                .upsert(rowsToUpsert, {
+                    onConflict:        'session_id,data_type,key_id',
+                    ignoreDuplicates:  false
+                });
+
+            if (error) {
+                const errMsg = error.message || '';
+                // FK 23503: instância já foi deletada — silencia e limpa cache para encerrar loop definitivamente
+                if (error.code === '23503' || errMsg.includes('fk_baileys_auth_instances') || errMsg.includes('foreign key constraint')) {
+                    deletedAuthSessions.add(sessionId);
+                    clearSessionCache(sessionId);
+                    logAuthThrottled(sessionId, 'WARN', `Instância ${sessionId} não existe mais no banco (FK 23503). Flush encerrado.`);
+                    return;
+                }
+                const isTransientNet = errMsg.includes('fetch failed') || errMsg.includes('ECONNRESET') || errMsg.includes('ETIMEDOUT');
+                logAuthThrottled(
+                    sessionId,
+                    isTransientNet ? 'WARN' : 'ERROR',
+                    `Flush crítico falhou para ${sessionId}: ${errMsg}`
+                );
+            }
+        } catch (e) {
+            const errMsg = e?.message || String(e);
+            const isTransientNet = errMsg.includes('fetch failed') || errMsg.includes('ECONNRESET') || errMsg.includes('ETIMEDOUT');
+            logAuthThrottled(
+                sessionId,
+                isTransientNet ? 'WARN' : 'ERROR',
+                `Exceção no flush crítico (${sessionId}): ${errMsg}`
+            );
+        }
+    }, 150);
+
+    pendingCriticalTimers.set(sessionId, timer);
 };
 
 export const useSupabaseAuthState = async (sessionId) => {
+    // Se a sessão foi recriada com o mesmo ID, libera da lista de deletadas
+    deletedAuthSessions.delete(sessionId);
     const cache = getSessionCache(sessionId);
 
     const fetchCreds = async () => {
-        try {
-            const { data, error } = await supabase
-                .from('baileys_auth_state')
-                .select('payload')
-                .eq('session_id', sessionId)
-                .eq('data_type', 'creds')
-                .eq('key_id', 'creds')
-                .maybeSingle();
-            
-            if (error) throw error;
-            if (!data?.payload) return null;
-            
-            return fixBuffer(data.payload);
-        } catch (e) {
-            return null;
+        const { data, error } = await supabase
+            .from('baileys_auth_state')
+            .select('payload')
+            .eq('session_id', sessionId)
+            .eq('data_type', 'creds')
+            .eq('key_id', 'creds')
+            .maybeSingle();
+        
+        // Falha transitória de rede/banco NÃO pode retornar null (evita initAuthCreds() sobrescrever sessão válida!)
+        if (error) {
+            throw new Error(`[AUTH] Erro transitório ao carregar credenciais de ${sessionId}: ${error.message}`);
         }
+        if (!data?.payload) return null;
+        
+        return fixBuffer(data.payload);
     };
 
     const creds = (await fetchCreds()) || initAuthCreds();
@@ -278,24 +344,35 @@ export const useSupabaseAuthState = async (sessionId) => {
                         }
                     }
 
-                    // 2. Se não estiver na RAM (bot acabou de ligar), busca no Supabase
+                    // 2. Se não estiver na RAM (bot acabou de ligar), busca no Supabase com 1 retry rápido em erro transitório
                     if (missingIds.length > 0) {
-                        try {
-                            const { data: dbData } = await supabase
-                                .from('baileys_auth_state')
-                                .select('key_id, payload')
-                                .eq('session_id', sessionId)
-                                .eq('data_type', type)
-                                .in('key_id', missingIds);
+                        for (let attempt = 1; attempt <= 2; attempt++) {
+                            try {
+                                const { data: dbData, error } = await supabase
+                                    .from('baileys_auth_state')
+                                    .select('key_id, payload')
+                                    .eq('session_id', sessionId)
+                                    .eq('data_type', type)
+                                    .in('key_id', missingIds);
 
-                            dbData?.forEach(row => {
-                                const val = fixBuffer(row.payload, type);
-                                if (val !== null && val !== undefined) {
-                                    data[row.key_id] = val;
-                                    cache.keys.set(`${type}::${row.key_id}`, val); // Alimenta a RAM para o futuro
+                                if (error) throw error;
+
+                                dbData?.forEach(row => {
+                                    const val = fixBuffer(row.payload, type);
+                                    if (val !== null && val !== undefined) {
+                                        data[row.key_id] = val;
+                                        cache.keys.set(`${type}::${row.key_id}`, val); // Alimenta a RAM para o futuro
+                                    }
+                                });
+                                break;
+                            } catch (e) {
+                                if (attempt === 1) {
+                                    await new Promise(r => setTimeout(r, 250));
+                                } else {
+                                    logAuthThrottled(sessionId, 'WARN', `Falha transitória ao ler chaves (${type}) no Supabase: ${e?.message || e}`);
                                 }
-                            });
-                        } catch (e) {}
+                            }
+                        }
                     }
                     return data;
                 },
@@ -338,20 +415,34 @@ export const useSupabaseAuthState = async (sessionId) => {
             }
         },
         saveCreds: async () => {
-            try {
-                const stringified = JSON.stringify(creds, BufferJSON.replacer);
-                const { error } = await supabase.from('baileys_auth_state').upsert({
-                    session_id: sessionId,
-                    data_type: 'creds',
-                    key_id: 'creds',
-                    payload: JSON.parse(stringified),
-                    updated_at: new Date()
-                }, { onConflict: 'session_id,data_type,key_id' });
-                
-                if (error) throw error;
-                // console.log(`[AUTH] Creds salvas para ${sessionId}`);
-            } catch (e) {
-                console.error(`❌ [AUTH] Erro ao salvar creds para ${sessionId}:`, e.message);
+            if (deletedAuthSessions.has(sessionId)) return;
+            for (let attempt = 1; attempt <= 2; attempt++) {
+                try {
+                    const stringified = JSON.stringify(creds, BufferJSON.replacer);
+                    const { error } = await supabase.from('baileys_auth_state').upsert({
+                        session_id: sessionId,
+                        data_type: 'creds',
+                        key_id: 'creds',
+                        payload: JSON.parse(stringified),
+                        updated_at: new Date()
+                    }, { onConflict: 'session_id,data_type,key_id' });
+                    
+                    if (error) {
+                        if (error.code === '23503' || error.message?.includes('fk_baileys_auth_instances')) {
+                            deletedAuthSessions.add(sessionId);
+                            clearSessionCache(sessionId);
+                            return;
+                        }
+                        throw error;
+                    }
+                    return;
+                } catch (e) {
+                    if (attempt === 1) {
+                        await new Promise(r => setTimeout(r, 250));
+                    } else {
+                        logAuthThrottled(sessionId, 'WARN', `Falha ao salvar creds de ${sessionId}: ${e?.message || e}`);
+                    }
+                }
             }
         }
     };

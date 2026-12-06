@@ -6,6 +6,7 @@ import { campaignQueue } from "../workers/campaignQueue.js";
 import { sendMessage } from "../services/baileys/sender.js";
 import { getSessionId } from "./whatsappController.js";
 import { aiStateStore } from "../services/ai/aiStateStore.js";
+import { formatTinyInstruction } from "../utils/tinyFont.js";
 
 const supabase = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_KEY, {
     auth: { persistSession: false }
@@ -206,25 +207,97 @@ export const createCampaign = async (req, res) => {
                 });
             }
 
-            // Opcional: salvar contatos importados no CRM (sem duplicar telefone)
+            // Opcional: salvar contatos importados no CRM (sem duplicar telefone e no funil padrão configurado)
             if (saveCustomContactsToCrm) {
                 const phones = Array.from(recipientMap.keys());
-                const { data: existingRows } = await supabase
-                    .from('leads')
-                    .select('id, phone')
-                    .eq('company_id', companyId)
-                    .in('phone', phones.slice(0, 1000));
-                const existingMap = new Map((existingRows || []).map(r => [normalizePhone(r.phone), r.id]));
+                const allLookupPhones = new Set();
+                for (const p of phones) {
+                    allLookupPhones.add(p);
+                    if (p.startsWith('55') && p.length === 13 && p[4] === '9') {
+                        allLookupPhones.add(p.slice(0, 4) + p.slice(5));
+                    } else if (p.startsWith('55') && p.length === 12) {
+                        allLookupPhones.add(p.slice(0, 4) + '9' + p.slice(4));
+                    }
+                }
 
+                // Consulta deduplicação em chunks de 500 (suporta até 5.000 contatos sem perder índices > 1000)
+                const lookupList = Array.from(allLookupPhones);
+                const existingMap = new Map();
+                for (let i = 0; i < lookupList.length; i += 500) {
+                    const { data: existingRows } = await supabase
+                        .from('leads')
+                        .select('id, phone')
+                        .eq('company_id', companyId)
+                        .in('phone', lookupList.slice(i, i + 500));
+                    (existingRows || []).forEach(r => {
+                        const np = normalizePhone(r.phone);
+                        if (np) {
+                            existingMap.set(np, r.id);
+                            if (np.startsWith('55') && np.length === 13 && np[4] === '9') {
+                                existingMap.set(np.slice(0, 4) + np.slice(5), r.id);
+                            } else if (np.startsWith('55') && np.length === 12) {
+                                existingMap.set(np.slice(0, 4) + '9' + np.slice(4), r.id);
+                            }
+                        }
+                    });
+                }
+
+                // Resolve a 1ª etapa do funil padrão configurado (pipelines.is_default = true)
+                let defaultStageId = null;
+                const { data: defaultPipe } = await supabase
+                    .from('pipelines')
+                    .select('id')
+                    .eq('company_id', companyId)
+                    .eq('is_default', true)
+                    .order('created_at', { ascending: true })
+                    .limit(1)
+                    .maybeSingle();
+
+                const targetPipeId = defaultPipe?.id || (await supabase
+                    .from('pipelines')
+                    .select('id')
+                    .eq('company_id', companyId)
+                    .order('created_at', { ascending: true })
+                    .limit(1)
+                    .maybeSingle()).data?.id || null;
+
+                if (targetPipeId) {
+                    const { data: firstStage } = await supabase
+                        .from('pipeline_stages')
+                        .select('id')
+                        .eq('company_id', companyId)
+                        .eq('pipeline_id', targetPipeId)
+                        .order('position', { ascending: true })
+                        .limit(1)
+                        .maybeSingle();
+                    defaultStageId = firstStage?.id || null;
+                }
+                if (!defaultStageId) {
+                    const { data: anyStage } = await supabase
+                        .from('pipeline_stages')
+                        .select('id')
+                        .eq('company_id', companyId)
+                        .order('position', { ascending: true })
+                        .limit(1)
+                        .maybeSingle();
+                    defaultStageId = anyStage?.id || null;
+                }
+
+                const basePos = Date.now();
                 const toInsert = [];
+                let idxPos = 0;
                 for (const [phone, rec] of recipientMap.entries()) {
                     if (existingMap.has(phone)) {
                         rec.leadId = existingMap.get(phone);
                     } else if (!rec.leadId) {
+                        const vars = rec.variables || {};
                         toInsert.push({
                             company_id: companyId,
                             name: rec.name,
                             phone,
+                            email: vars.email || null,
+                            pipeline_stage_id: defaultStageId,
+                            position: basePos + idxPos++,
                             tags: ['importado_campanha'],
                             status: 'new'
                         });
@@ -232,10 +305,13 @@ export const createCampaign = async (req, res) => {
                 }
                 if (toInsert.length > 0) {
                     for (let i = 0; i < toInsert.length; i += 100) {
-                        const { data: inserted } = await supabase
+                        const { data: inserted, error: insErr } = await supabase
                             .from('leads')
                             .insert(toInsert.slice(i, i + 100))
                             .select('id, phone');
+                        if (insErr) {
+                            console.warn(`⚠️ [CAMPAIGN] Erro ao salvar lote de leads no CRM: ${insErr.message}`);
+                        }
                         (inserted || []).forEach(row => {
                             const p = normalizePhone(row.phone);
                             if (p && recipientMap.has(p)) recipientMap.get(p).leadId = row.id;
@@ -264,6 +340,8 @@ export const createCampaign = async (req, res) => {
                 url: String(media.url),
                 caption: media.caption || '',
                 fileName: media.fileName || '',
+                mimetype: media.mimetype || '',
+                instruction: String(media.instruction || '').replace(/\r?\n/g, ' ').trim().slice(0, 55),
                 simulateRecordingSeconds: Number(media.simulateRecordingSeconds) || 6
             } : null,
             abTest: abTest?.enabled && (String(abTest.messageB || '').trim() || abTest.mediaB?.url) ? {
@@ -494,22 +572,30 @@ export const sendCampaignTest = async (req, res) => {
         }
 
         if (media?.url) {
+            const tinyInst = media.instruction ? formatTinyInstruction(media.instruction) : '';
+            const baseCaption = finalMessage || media.caption || '';
+            const composedCaption = media.type === 'ptt_live'
+                ? ''
+                : [tinyInst, baseCaption].filter(Boolean).join('\n\n');
+
             await sendMessage({
                 sessionId,
                 companyId,
                 to: cleanPhone,
                 type: media.type || 'image',
                 url: media.url,
-                caption: finalMessage || media.caption || '',
+                caption: composedCaption,
                 fileName: media.fileName || undefined,
+                mimetype: media.mimetype || undefined,
                 ptt: media.type === 'ptt_live',
                 simulateRecordingSeconds: media.type === 'ptt_live' ? (Number(media.simulateRecordingSeconds) || 3) : undefined,
                 origin: 'campaign',
                 timingConfig: { min_delay_seconds: 1, max_delay_seconds: 2, override_typing_time: 1000 }
             });
-            if (media.type === 'ptt_live' && finalMessage) {
+            if (media.type === 'ptt_live' && (tinyInst || finalMessage)) {
+                const pttFollowText = [tinyInst, finalMessage].filter(Boolean).join('\n\n');
                 await sendMessage({
-                    sessionId, companyId, to: cleanPhone, type: 'text', content: finalMessage, origin: 'campaign',
+                    sessionId, companyId, to: cleanPhone, type: 'text', content: pttFollowText, origin: 'campaign',
                     timingConfig: { min_delay_seconds: 1, max_delay_seconds: 2, override_typing_time: 1000 }
                 });
             }
@@ -596,24 +682,32 @@ export const getCampaignReport = async (req, res) => {
     const { id } = req.params;
 
     try {
-        const [{ data: campaign, error: cErr }, { data: rows }] = await Promise.all([
+        const [
+            { data: campaign, error: cErr },
+            { data: rows },
+            { count: sentCount },
+            { count: failedCount },
+            { count: pendingCount }
+        ] = await Promise.all([
             supabase.from('campaigns').select('*').eq('id', id).eq('company_id', companyId).single(),
             supabase
                 .from('campaign_leads')
                 .select('id, lead_id, phone, lead_name, status, sent_at, error_log, leads(name, phone)')
                 .eq('campaign_id', id)
                 .order('sent_at', { ascending: false, nullsFirst: false })
-                .limit(100)
+                .limit(100),
+            supabase.from('campaign_leads').select('id', { count: 'exact', head: true }).eq('campaign_id', id).eq('status', 'sent'),
+            supabase.from('campaign_leads').select('id', { count: 'exact', head: true }).eq('campaign_id', id).eq('status', 'failed'),
+            supabase.from('campaign_leads').select('id', { count: 'exact', head: true }).eq('campaign_id', id).eq('status', 'pending')
         ]);
 
         if (cErr || !campaign) return res.status(404).json({ error: "Campanha não encontrada." });
 
-        const counts = { pending: 0, sent: 0, failed: 0 };
-        (rows || []).forEach(r => {
-            if (r.status === 'sent') counts.sent++;
-            else if (r.status === 'failed') counts.failed++;
-            else counts.pending++;
-        });
+        const counts = {
+            pending: Number(pendingCount || 0),
+            sent: Number(sentCount || 0),
+            failed: Number(failedCount || 0)
+        };
 
         return res.json({
             success: true,

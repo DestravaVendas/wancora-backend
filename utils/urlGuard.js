@@ -1,4 +1,5 @@
 import net from 'net';
+import dns from 'dns/promises';
 
 const BLOCKED_HOSTNAMES = new Set([
     'localhost',
@@ -28,15 +29,14 @@ function isPrivateIPv6(ip) {
     if (normalized === '::1' || normalized === '::') return true;
     if (normalized.startsWith('fc') || normalized.startsWith('fd')) return true; // Unique local fc00::/7
     if (normalized.startsWith('fe80:')) return true; // Link-local
-    if (normalized.startsWith('::ffff:')) {
-        const ipv4 = normalized.slice(7);
-        if (net.isIPv4(ipv4)) return isPrivateIPv4(ipv4);
-    }
+    // Bloqueia qualquer IPv4-mapped IPv6 (tanto ::ffff:127.0.0.1 quanto hex ::ffff:7f00:1)
+    if (normalized.startsWith('::ffff:')) return true;
+    if (normalized.startsWith('64:ff9b::')) return true; // NAT64
     return false;
 }
 
 /**
- * Valida se uma URL externa é segura contra SSRF.
+ * Valida se uma URL externa é segura contra SSRF (validação síncrona).
  * Bloqueia protocolos não-HTTP(S), localhost, metadados cloud e IPs privados.
  * @param {string} rawUrl
  * @returns {URL}
@@ -76,5 +76,28 @@ export function assertSafeExternalUrl(rawUrl) {
         throw new Error(`IPv6 privado bloqueado por política anti-SSRF: ${hostname}`);
     }
 
+    return parsed;
+}
+
+/**
+ * Validação assíncrona anti-SSRF com resolução DNS real (previne DNS rebinding).
+ * @param {string} rawUrl
+ * @returns {Promise<URL>}
+ */
+export async function assertSafeExternalUrlWithDns(rawUrl) {
+    const parsed = assertSafeExternalUrl(rawUrl);
+    const hostname = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+
+    if (net.isIP(hostname) === 0) {
+        const records = await dns.lookup(hostname, { all: true });
+        for (const rec of records) {
+            if (rec.family === 4 && isPrivateIPv4(rec.address)) {
+                throw new Error(`DNS resolveu para IPv4 privado (${rec.address}) — bloqueado por anti-SSRF.`);
+            }
+            if (rec.family === 6 && isPrivateIPv6(rec.address)) {
+                throw new Error(`DNS resolveu para IPv6 privado (${rec.address}) — bloqueado por anti-SSRF.`);
+            }
+        }
+    }
     return parsed;
 }

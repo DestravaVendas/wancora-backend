@@ -5,6 +5,7 @@ import { handleReceiptUpdate, handleMessageUpdate, handleReaction } from './hand
 import { handleHistorySync, resetHistoryState } from './handlers/historyHandler.js'; // Import atualizado
 import { handleGroupsUpsert } from './handlers/groupHandler.js'; // [NOVO] Handler de Comunidades
 import { enqueueMessage, drainSessionQueue } from './messageQueue.js';
+import { leadTracker } from '../tracking/leadTracker.js';
 import { createClient } from '@supabase/supabase-js';
 
 const supabase = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_KEY);
@@ -100,14 +101,21 @@ export const setupListeners = ({ sock, sessionId, companyId }) => {
         const phoneJid = normalizeJid(mapping.pn);
         if (!lidJid || !phoneJid || lidJid === phoneJid) return;
         try {
+            // Atualiza imediatamente no LeadTracker O(1) em RAM para resolução instantânea de @lid
+            leadTracker.upsertLeadContext(companyId, {
+                lid: lidJid,
+                jid: phoneJid,
+                phone: phoneJid.split('@')[0].replace(/\D/g, ''),
+                session_id: sessionId
+            });
             await supabase.from('identity_map').upsert({
                 lid_jid: lidJid,
                 phone_jid: phoneJid,
                 company_id: companyId
             }, { onConflict: 'lid_jid, company_id' });
-            console.log(`🗺️ [BAILEYS v7] lid-mapping.update persistido: ${lidJid} -> ${phoneJid}`);
+            console.log(`[INFO] [BAILEYS v7] lid-mapping.update persistido: ${lidJid} -> ${phoneJid}`);
         } catch (e) {
-            console.error('❌ [BAILEYS v7] Erro ao salvar lid-mapping.update:', e.message);
+            console.warn(`[WARN] [BAILEYS v7] Falha ao salvar lid-mapping.update: ${e.message}`);
         }
     });
 

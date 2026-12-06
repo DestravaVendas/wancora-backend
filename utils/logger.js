@@ -14,6 +14,14 @@ const safeSanitize = (obj, seen = new WeakSet()) => {
     if (seen.has(obj)) return '[Circular Reference]';
     seen.add(obj);
 
+    if (obj instanceof Error) {
+        return {
+            name: obj.name,
+            message: obj.message,
+            stack: typeof obj.stack === 'string' ? obj.stack.substring(0, 3000) : undefined
+        };
+    }
+
     if (Array.isArray(obj)) {
         return obj.map(item => safeSanitize(item, seen));
     }
@@ -34,45 +42,77 @@ const safeSanitize = (obj, seen = new WeakSet()) => {
     return cleanObj;
 };
 
+// Rate-limit para falhas de escrita do próprio Logger (evita flood de FATAL LOGGER FAIL quando Supabase oscila)
+let lastLoggerFailWrite = 0;
+
+// Mapeia severidade estendida (critical/emergent) para o enum aceito pela tabela system_logs
+const toDbLevel = (level) => {
+    const l = String(level || 'info').toLowerCase();
+    if (l === 'critical' || l === 'emergent' || l === 'fatal') return 'fatal';
+    if (l === 'error' || l === 'warn' || l === 'info') return l;
+    return 'info';
+};
+
 // Objeto de Log Centralizado
 const LoggerInstance = {
     /**
-     * Grava um log no banco de dados.
+     * Grava um log no banco de dados e emite severidade estruturada no stdout/stderr.
      */
     log: async (level, source, message, metadata = {}, companyId = null) => {
-        // Em dev, mostra no console para debug rápido
-        if (process.env.NODE_ENV !== 'production' || level === 'fatal') {
+        const displayLevel = String(level || 'info').toUpperCase();
+        const dbLevel = toDbLevel(level);
+
+        // Emite no stdout/stderr com severidade correta para classificação no Render
+        if (
+            process.env.NODE_ENV !== 'production' ||
+            ['WARN', 'ERROR', 'FATAL', 'CRITICAL', 'EMERGENT'].includes(displayLevel)
+        ) {
             const timestamp = new Date().toISOString();
-            const consoleMsg = `[${timestamp}] [${level.toUpperCase()}] [${source}] ${message}`;
-            if (level === 'error' || level === 'fatal') console.error(consoleMsg);
-            else console.log(consoleMsg);
+            const consoleMsg = `[${timestamp}] [${displayLevel}] [${source}] ${message}`;
+            if (['ERROR', 'FATAL', 'CRITICAL', 'EMERGENT'].includes(displayLevel)) {
+                process.stderr.write(`${consoleMsg}\n`);
+            } else if (displayLevel === 'WARN') {
+                process.stderr.write(`${consoleMsg}\n`);
+            } else {
+                process.stdout.write(`${consoleMsg}\n`);
+            }
         }
 
         try {
             // Prepara payload seguro
             const safeMetadata = safeSanitize(metadata);
-            
-            // Gravação Fire-and-Forget
-            supabase.from('system_logs').insert({
-                level,
+
+            // Gravação com await para evitar UnhandledPromiseRejection no Node 22 e manter mutex real
+            const { error } = await supabase.from('system_logs').insert({
+                level: dbLevel,
                 source,
                 message: (message || '').substring(0, 1000),
                 metadata: safeMetadata,
                 company_id: companyId,
                 created_at: new Date()
-            }).then(({ error }) => {
-                if (error) {
-                    console.error("FATAL LOGGER FAIL: Falha ao escrever log no Supabase:", error.message);
-                }
             });
+
+            if (error) {
+                const now = Date.now();
+                if (now - lastLoggerFailWrite > 30000) {
+                    lastLoggerFailWrite = now;
+                    process.stderr.write(`[WARN] [LOGGER] Falha transitória ao persistir log no Supabase: ${error.message}\n`);
+                }
+            }
         } catch (e) {
-            console.error("FATAL LOGGER FAIL: Exceção crítica no Logger:", e);
+            const now = Date.now();
+            if (now - lastLoggerFailWrite > 30000) {
+                lastLoggerFailWrite = now;
+                process.stderr.write(`[WARN] [LOGGER] Exceção transitória ao persistir log no Supabase: ${e?.message || e}\n`);
+            }
         }
     },
 
     info: (source, message, meta, companyId) => LoggerInstance.log('info', source, message, meta, companyId),
     warn: (source, message, meta, companyId) => LoggerInstance.log('warn', source, message, meta, companyId),
     error: (source, message, meta, companyId) => LoggerInstance.log('error', source, message, meta, companyId),
+    critical: (source, message, meta, companyId) => LoggerInstance.log('critical', source, message, meta, companyId),
+    emergent: (source, message, meta, companyId) => LoggerInstance.log('emergent', source, message, meta, companyId),
     fatal: (source, message, meta, companyId) => LoggerInstance.log('fatal', source, message, meta, companyId),
 
     /**
@@ -103,14 +143,18 @@ const LoggerInstance = {
             originalConsoleError.apply(console, args);
             const msg = args.map(safeArgToString).join(' ');
 
-            // Blocklist secundária: erros que NÃO devem gerar log no Supabase
-            // (para evitar loop caso o próprio Supabase gere um console.error)
+            // Blocklist secundária: erros transitórios/infra que NÃO devem gerar loop de escrita no Supabase
             if (
                 msg.includes('rate limit') ||
                 msg.includes('socket disconnect') ||
                 msg.includes('Falha ao escrever log') ||
+                msg.includes('Falha transitória ao persistir log') ||
                 msg.includes('system_logs') ||
-                msg.includes('violates check constraint')
+                msg.includes('violates check constraint') ||
+                msg.includes('fetch failed') ||
+                msg.includes('ECONNREFUSED') ||
+                msg.includes('ETIMEDOUT') ||
+                msg.includes('Bad MAC')
             ) return;
 
             globalThis[LOGGING_LOCK] = true;

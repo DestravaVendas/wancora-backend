@@ -2,12 +2,13 @@ import { createClient } from "@supabase/supabase-js";
 import { GoogleGenAI, Type } from "@google/genai";
 import { whatsappGateway } from "../gateway/whatsappGateway.js";
 import { aiStateStore } from "../ai/aiStateStore.js";
+import { leadTracker } from "../tracking/leadTracker.js";
 import { updateLeadMemoryAsync } from "../ai/memorySummarizer.js";
+import { callFallbackLLM } from "../ai/llmFallback.js";
 import { getSessionId } from "../../controllers/whatsappController.js";
 import { scheduleMeeting, handoffAndReport, checkAvailability, searchFiles, sendFile } from "../ai/agentTools.js";
 import { Logger } from "../../utils/logger.js";
 import { buildSystemPrompt } from "../../utils/promptBuilder.js";
-import { expandBotStepCommands } from "../ai/scriptSteps.js";
 import getRedisClient from "../redisClient.js";
 import { EventEmitter } from "events";
 
@@ -19,7 +20,54 @@ const supabase = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_KEY
 // Mantido caso outras partes locais necessitem, mas core agora usa aiQueue.js
 export const aiBus = new EventEmitter();
 
-const processingLock = new Set();
+// 🛡️ Lock com TTL automático (Map<key, expiresAt>) — deadlock fisicamente impossível
+const LOCK_TTL_MS = 90_000;
+const processingLock = new Map();
+// Fila leve de pendência por contato: se chegar msg enquanto a IA responde,
+// acumula aqui e executa logo após o turno terminar (fim definitivo de CONCURRENCY_LOCK!)
+const pendingAfterLock = new Map();
+
+const isLockActive = (key) => {
+    const entry = processingLock.get(key);
+    if (!entry) return false;
+    if (Date.now() > entry.expiresAt) {
+        processingLock.delete(key);
+        return false;
+    }
+    return true;
+};
+
+const acquireContactLock = (key) => {
+    const token = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    processingLock.set(key, { expiresAt: Date.now() + LOCK_TTL_MS, token });
+    return token;
+};
+
+const releaseContactLock = (key, token) => {
+    const current = processingLock.get(key);
+    if (current && current.token === token) {
+        processingLock.delete(key);
+    }
+};
+
+const queuePendingForContact = (key, messageData) => {
+    const existing = pendingAfterLock.get(key);
+    if (existing) {
+        const mergedContent = [existing.content, messageData.content].filter(Boolean).join('\n');
+        const mergedIds = Array.from(new Set([
+            ...(existing.batchedIds || [existing.whatsapp_id]),
+            ...(messageData.batchedIds || [messageData.whatsapp_id])
+        ].filter(Boolean)));
+        pendingAfterLock.set(key, {
+            ...messageData,
+            content: mergedContent,
+            batchedIds: mergedIds
+        });
+    } else {
+        pendingAfterLock.set(key, { ...messageData });
+    }
+};
+
 const aiInstances = new Map();
 const botQuarantineMemory = new Map(); // Fallback em RAM para quarentena de outra IA/Bot (TTL 30 min)
 const BOT_QUARANTINE_TTL_SEC = 30 * 60;
@@ -397,31 +445,39 @@ const matchAgent = (content, lead, lastMsgDate, agents, leadAuth = null, activeS
 // 🛡️ NOVO GATILHO DIRETO (Sem Memory-Limit)
 // Acionada exclusivamente pelo aiWorker (BullMQ) para processamento resiliente.
 export const internalProcessAI = async (messageData) => {
-    let { whatsapp_id: id, content, remote_jid, company_id, from_me, message_type, transcription, created_at, session_id: msgSessionId, push_name: pushName } = messageData;
+    let { whatsapp_id: id, content, remote_jid, company_id, from_me, message_type, transcription, created_at, session_id: msgSessionId, push_name: pushName, tracking_code: trackingCode } = messageData;
+    const originalRemoteJid = remote_jid;
+    const originalLid = remote_jid?.includes('@lid') ? remote_jid : null;
 
-    console.log(`\n🔔 [RAIO-X SENTINEL — PISTA 1 CEGA] Processando:`, id);
+    console.log(`[INFO] [SENTINEL LIVE] Processando msg=${id}${trackingCode ? ` trk=${trackingCode}` : ''} jid=${remote_jid}`);
 
-    // 🛡️ [TRAVA HUMANA IMEDIATA + CIRCUIT-BREAKER API KEY] Checa Redis ANTES de qualquer processamento
+    // 🛡️ [TRAVA HUMANA IMEDIATA + CIRCUIT-BREAKER API KEY] Checa estado ANTES de qualquer processamento
     const [initialPause, keyBroken] = await Promise.all([
-        aiStateStore.isAIPaused(company_id, remote_jid),
-        aiStateStore.isKeyInvalid(company_id)
+        aiStateStore.isAIPaused(company_id, remote_jid).catch(() => ({ paused: false })),
+        aiStateStore.isKeyInvalid(company_id).catch(() => false)
     ]);
     if (initialPause.paused) {
-        console.log(`   ⏸️ [SENTINEL] IA pausada no Redis (${initialPause.reason}) para ${remote_jid}. Abortando.`);
         return;
     }
     if (keyBroken) {
-        console.warn(`   🔑 [SENTINEL] Circuit-breaker ativo (API Key inválida) para empresa ${company_id}. Abortando.`);
+        console.warn(`[WARN] [SENTINEL] Circuit-breaker ativo (API Key inválida) para empresa ${company_id}.`);
         return;
     }
 
-    // 🛡️ [CONCURRENCY LOCK] Impede que a IA processe o mesmo lead ao mesmo tempo
-    const originalLockJid = remote_jid;
-    if (processingLock.has(originalLockJid)) {
-        console.warn(`   ⚠️ [SENTINEL LOCK] O lead ${originalLockJid} já está sendo processado. Lançando erro para re-enfileirar no BullMQ.`);
-        throw new Error('CONCURRENCY_LOCK');
+    // 🛡️ [CONCURRENCY LOCK SEM ERRO] Se o mesmo lead já está em processamento,
+    // enfileira a mensagem em memória para execução imediata ao fim do turno (ZERO CONCURRENCY_LOCK / ZERO VÁCUO)
+    const rawDigitsForLock = String(remote_jid || '').split('@')[0].replace(/\D/g, '');
+    const canonicalLockPhone = (rawDigitsForLock.startsWith('55') && rawDigitsForLock.length === 13 && rawDigitsForLock[4] === '9')
+        ? rawDigitsForLock.slice(0, 4) + rawDigitsForLock.slice(5)
+        : rawDigitsForLock;
+    const lockKey = `${company_id}:${canonicalLockPhone || remote_jid}`;
+
+    if (isLockActive(lockKey)) {
+        queuePendingForContact(lockKey, messageData);
+        console.log(`[INFO] [SENTINEL] Lead ${canonicalLockPhone || remote_jid} já em turno ativo. Mensagem enfileirada para continuação imediata.`);
+        return;
     }
-    processingLock.add(originalLockJid);
+    const lockToken = acquireContactLock(lockKey);
 
     try {
         // O [TIME GUARDIAN] foi movido mais para baixo após sabermos qual agente deu match.
@@ -439,64 +495,62 @@ export const internalProcessAI = async (messageData) => {
 
         // 🛡️ [ESTABILIDADE] Bloqueio de mensagens vazias ou não descriptografadas
     if (!content && !transcription) {
-        console.log(`   ⚠️ [SENTINEL] Mensagem ${id} sem conteúdo ou transcrição. Ignorando.`);
         return;
     }
 
     const msgTime = new Date(created_at).getTime();
     const msgAgeSeconds = (Date.now() - msgTime) / 1000;
-    // 🛡️ [FIX BUG 1] O guard de 180s bloqueava TODOS os jobs do Recovery Watchdog.
-    // Jobs marcados com is_recovery=true podem recuperar conversas recentes de até 4h no vácuo.
-    const maxAgeSeconds = messageData.is_recovery ? (4 * 60 * 60) : 180; // 4h para recovery, 3min para realtime
+    // Jobs de recovery podem retomar conversas no vácuo de até 12h (ex: após queda longa)
+    const maxAgeSeconds = messageData.is_recovery ? (12 * 60 * 60) : 180;
     if (msgAgeSeconds > maxAgeSeconds) {
-        if (!messageData.is_recovery) {
-            console.log(`   ❌ Bloqueio: Mensagem muito antiga (${Math.round(msgAgeSeconds)}s > ${maxAgeSeconds}s).`);
-            return;
-        }
-    }
-
-    // 🛡️ [LOCK POR CONTATO] Impede processamento paralelo duplicado para o mesmo cliente
-    // (ex: quando o lead manda 2 mensagens em sequência durante a digitação da IA)
-    const rawDigitsForLock = String(remote_jid || '').split('@')[0].replace(/\D/g, '');
-    const canonicalLockPhone = (rawDigitsForLock.startsWith('55') && rawDigitsForLock.length === 13 && rawDigitsForLock[4] === '9')
-        ? rawDigitsForLock.slice(0, 4) + rawDigitsForLock.slice(5)
-        : rawDigitsForLock;
-    const lockKey = `${company_id}:${msgSessionId}:${canonicalLockPhone || remote_jid}`;
-    if (processingLock.has(lockKey)) {
-        console.log(`   ❌ Bloqueio: Conversa ${canonicalLockPhone || remote_jid} já em processamento simultâneo.`);
         return;
     }
-    processingLock.add(lockKey);
-    const lockTimer = setTimeout(() => processingLock.delete(lockKey), 120000);
 
     let searchPhone = remote_jid.split('@')[0].replace(/\D/g, '');
     
-    // 🛡️ CORREÇÃO DE LID: Se for LID, busca o telefone real no identity_map
+    // 🛡️ CORREÇÃO DE LID: Primeiro tenta LeadTracker O(1) em RAM, depois identity_map no Supabase
     if (remote_jid.includes('@lid')) {
-        try {
-            const { data: idMap } = await supabase.from('identity_map')
-                .select('phone_jid')
-                .eq('company_id', company_id)
-                .eq('lid_jid', remote_jid)
-                .maybeSingle();
-                
-            if (idMap && idMap.phone_jid) {
-                searchPhone = idMap.phone_jid.split('@')[0].replace(/\D/g, '');
-                console.log(`   🗺️ LID Resolvido: ${remote_jid} -> ${searchPhone}`);
-                // [FIX] Update remote_jid so we actually send to the real PN!
-                remote_jid = idMap.phone_jid;
+        const fastLidTrack = await leadTracker.resolveFast(company_id, { lid: remote_jid, trackingCode });
+        if (fastLidTrack?.jid && !fastLidTrack.jid.includes('@lid')) {
+            remote_jid = fastLidTrack.jid;
+            searchPhone = remote_jid.split('@')[0].replace(/\D/g, '');
+        } else {
+            try {
+                const { data: idMap } = await supabase.from('identity_map')
+                    .select('phone_jid')
+                    .eq('company_id', company_id)
+                    .eq('lid_jid', remote_jid)
+                    .maybeSingle();
+                    
+                if (idMap && idMap.phone_jid) {
+                    searchPhone = idMap.phone_jid.split('@')[0].replace(/\D/g, '');
+                    remote_jid = idMap.phone_jid;
+                    leadTracker.upsertLeadContext(company_id, {
+                        lid: originalLid,
+                        jid: remote_jid,
+                        phone: searchPhone,
+                        session_id: msgSessionId
+                    });
+                }
+            } catch (e) {
+                console.warn(`[WARN] [SENTINEL] Falha ao resolver LID ${remote_jid}: ${e.message}`);
             }
-        } catch (e) {
-            console.error("   ❌ Erro ao resolver LID no Sentinel:", e.message);
         }
     }
 
     const contactKey = aiStateStore.normalizeContactKey(remote_jid);
     const phone = searchPhone;
 
-    // 🧠 [PISTA 1 — ZERO LEITURA DE `messages` OU `leads` DO CHAT]
-    // Carrega em paralelo: Memória Resumida do Lead + Config/Agentes + Turnos Imediatos + Passe Whitelist/Campanha + Sessão Ativa
-    const [leadMemory, companyAICfg, recentTurns, leadAuth, activeSession] = await Promise.all([
+    // 🧠 [PISTA 1 — LOOKUP O(1) LEAD TRACKER + ESTADO]
+    // Carrega em paralelo: LeadTracker O(1) + Memória + Config/Agentes + Turnos + Passe Campanha + Sessão Ativa
+    const [trackedLead, leadMemory, companyAICfg, recentTurns, rawLeadAuth, activeSession] = await Promise.all([
+        leadTracker.resolveFast(company_id, {
+            jid: remote_jid,
+            lid: originalLid,
+            phone,
+            leadId: messageData.lead_id,
+            trackingCode
+        }),
         aiStateStore.getLeadMemory(company_id, contactKey),
         aiStateStore.getCompanyAIConfig(company_id),
         aiStateStore.getRecentTurns(company_id, contactKey),
@@ -504,22 +558,34 @@ export const internalProcessAI = async (messageData) => {
         aiStateStore.getActiveAgentSession(company_id, contactKey)
     ]);
 
+    // 🎯 Se Redis caiu ou o passe não veio dele, reconstrói instantaneamente do LeadTracker em RAM!
+    const leadAuth = rawLeadAuth?.authorized
+        ? rawLeadAuth
+        : (trackedLead?.campaign_id || trackedLead?.agent_id
+            ? {
+                authorized: true,
+                source: trackedLead.source || 'campaign',
+                campaignId: trackedLead.campaign_id,
+                campaignName: trackedLead.campaign_name || 'Campanha',
+                agentId: trackedLead.agent_id || null,
+                offerContext: trackedLead.offer_context || ''
+            }
+            : rawLeadAuth);
+
     // 🔒 [DEFESA EM PROFUNDIDADE — WHITELIST]
-    // Caso o modo restrito tenha sido ativado enquanto a mensagem estava no debounce
     if ((companyAICfg.aiConfig?.listening_mode || 'open') === 'whitelist_only' && !leadAuth?.authorized) {
-        console.log(`   🔒 [SENTINEL - WHITELIST] Bloqueio: Contato ${contactKey} sem passe ativo no modo restrito.`);
         return;
     }
 
-    const resolvedLeadName = leadMemory.leadName || pushName || phone || 'Cliente';
+    const resolvedLeadName = trackedLead?.lead_name || leadMemory.leadName || pushName || phone || 'Cliente';
     const lead = {
-        id: messageData.lead_id || null,
+        id: trackedLead?.lead_id || messageData.lead_id || null,
         name: resolvedLeadName,
-        owner_id: null,
-        pipeline_stage_id: null
+        owner_id: trackedLead?.owner_id || null,
+        pipeline_stage_id: trackedLead?.pipeline_stage_id || null
     };
 
-    console.log(`   🧠 [MEMÓRIA] Contato: ${resolvedLeadName} (${contactKey}) | Resumo: ${leadMemory.summary ? 'SIM' : 'NOVO'}`);
+    console.log(`[INFO] [SENTINEL] Lead=${resolvedLeadName} (${contactKey}) | Campanha=${leadAuth?.campaignName || 'organico'} | Trk=${trackedLead?.last_tracking_code || trackingCode || '-'}`);
 
     let userMessage = content;
     let activeTranscription = transcription;
@@ -602,26 +668,14 @@ export const internalProcessAI = async (messageData) => {
             reportingPhones
         ).catch(() => {});
 
-        const sessionIdStop = msgSessionId || await getSessionId(company_id);
-        if (sessionIdStop) {
-            await whatsappGateway.sendText({
-                sessionId: sessionIdStop,
-                companyId: company_id,
-                to: remote_jid,
-                text: 'Entendido! Vou transferir seu atendimento para um de nossos especialistas agora mesmo. Em instantes alguém da equipe vai falar com você.',
-                origin: 'ai',
-                timingConfig: { min_delay_seconds: 2, max_delay_seconds: 4, override_typing_time: 2000 }
-            }).catch(() => {});
-        }
-
+        // handoffAndReport já avisa o cliente e notifica os responsáveis (sem envio duplicado)
         const processedIdsStop = Array.isArray(messageData.batchedIds) && messageData.batchedIds.length > 0
             ? Array.from(new Set([...messageData.batchedIds, id].filter(Boolean)))
             : [id];
-        supabase.from('messages')
+        await supabase.from('messages')
             .update({ ai_processed: true, ai_error: null })
             .in('whatsapp_id', processedIdsStop)
-            .eq('company_id', company_id)
-            .then(() => {}).catch(() => {});
+            .eq('company_id', company_id);
         return;
     }
 
@@ -652,10 +706,21 @@ export const internalProcessAI = async (messageData) => {
         }
 
 
+        // 🧠 [MEMÓRIA DE TURNOS IMEDIATOS — REDIS + FALLBACK O(1) LEAD TRACKER RAM]
+        // Calculado antes do Anti-Bot Guard para manter precisão mesmo se o Redis estiver offline!
+        const effectiveRecentTurns = (recentTurns && recentTurns.length > 0)
+            ? recentTurns
+            : (Array.isArray(trackedLead?.last_messages)
+                ? trackedLead.last_messages
+                    .filter(m => m.content && m.whatsapp_id !== id)
+                    .slice(-12)
+                    .map(m => ({ role: m.direction === 'out' ? 'model' : 'user', text: m.content }))
+                : []);
+
         // 🤖 [ANTI-BOT / ANTI-IA GUARD — CAMADA 1 & QUARENTENA (0 TOKENS)]
         // Verifica antes de gastar cota do Gemini se a mensagem é saudação automática, URA, loop ou outra IA.
-        const isFirstUserTurn = !recentTurns || recentTurns.filter(t => t.role === 'user').length === 0;
-        const botCheck = detectAutomatedOrBotMessage(userMessage, isFirstUserTurn, recentTurns);
+        const isFirstUserTurn = effectiveRecentTurns.filter(t => t.role === 'user').length === 0;
+        const botCheck = detectAutomatedOrBotMessage(userMessage, isFirstUserTurn, effectiveRecentTurns);
         if (botCheck.isBot) {
             console.log(`   🤖 [ANTI-IA GUARD] Robô/outra IA detectada (${botCheck.reason}) para ${contactKey}. Ativando quarentena 30min (0 tokens) aguardando humano real.`);
             await setBotQuarantine(company_id, contactKey, botCheck.reason);
@@ -704,10 +769,10 @@ export const internalProcessAI = async (messageData) => {
         const ai = getAIClient(activeApiKey);
         if (!ai) return;
 
-        // 🧠 [MEMÓRIA DE TURNOS IMEDIATOS NO REDIS] — ZERO leitura da tabela `messages`
+        // 🧠 [HISTÓRICO DE TURNOS PARA O GEMINI]
         let chatHistory = [];
-        if (recentTurns && recentTurns.length > 0) {
-            const rawHistory = recentTurns.map(t => ({
+        if (effectiveRecentTurns.length > 0) {
+            const rawHistory = effectiveRecentTurns.map(t => ({
                 role: t.role === 'model' ? 'model' : 'user',
                 parts: [{ text: t.text }]
             }));
@@ -718,9 +783,23 @@ export const internalProcessAI = async (messageData) => {
         }
 
         let systemInstruction = buildSystemPrompt(agent);
-        const textFilesKnowledge = agent.knowledge_config?.text_files?.map(f => `Documento: ${f.name} - Link: ${f.url}`).join('\n') || '';
+        // RAG REAL: injeta o conteúdo extraído (extracted_text) dos documentos anexados na Base de Conhecimento
+        const MAX_DOC_CHARS = 8000;
+        const MAX_TOTAL_KNOWLEDGE_CHARS = 24000;
+        let totalKnowledgeChars = 0;
+        const textFilesKnowledge = (agent.knowledge_config?.text_files || []).map((f) => {
+            if (!f) return '';
+            const extracted = typeof f.extracted_text === 'string' ? f.extracted_text.trim() : '';
+            if (extracted && totalKnowledgeChars < MAX_TOTAL_KNOWLEDGE_CHARS) {
+                const remaining = MAX_TOTAL_KNOWLEDGE_CHARS - totalKnowledgeChars;
+                const slice = extracted.slice(0, Math.min(MAX_DOC_CHARS, remaining));
+                totalKnowledgeChars += slice.length;
+                return `=== DOCUMENTO: ${f.name} ===\n${slice}\n=== FIM DO DOCUMENTO ===`;
+            }
+            return `Documento: ${f.name} (referência: ${f.url || 'sem link'})`;
+        }).filter(Boolean).join('\n\n');
         const mediaFilesKnowledge = agent.knowledge_config?.media_files?.map(f => `Mídia (${f.type || 'arquivo'}): ${f.name}${f.caption ? ` (${f.caption})` : ''} - Link: ${f.url}`).join('\n') || '';
-        const filesKnowledge = [textFilesKnowledge, mediaFilesKnowledge].filter(Boolean).join('\n');
+        const filesKnowledge = [textFilesKnowledge, mediaFilesKnowledge].filter(Boolean).join('\n\n');
 
         // Consciência Temporal (Dia da semana + Data completa)
         const agora = new Date();
@@ -799,45 +878,71 @@ export const internalProcessAI = async (messageData) => {
                     }
                 });
             } catch (err) {
-                const is503 = err.message?.includes('503') || err.status === 503;
-                const is429 = err.message?.includes('429') || err.status === 429 || err.message?.includes('Resource Exhausted') || err.message?.includes('RESOURCE_EXHAUSTED');
+                const msg = String(err?.message || '');
+                const is503 = msg.includes('503') || err.status === 503;
+                const is429 = msg.includes('429') || err.status === 429 || msg.includes('Resource Exhausted') || msg.includes('RESOURCE_EXHAUSTED');
+                const isTransientServerOrNet =
+                    err.status === 500 || err.status === 502 || err.status === 504 ||
+                    /500|502|504|fetch failed|ECONNRESET|ETIMEDOUT|UND_ERR/i.test(msg);
 
-                // --- TRATAMENTO 503: Sobrecarga do servidor Gemini ---
-                if (is503 && retryCount < 5) {
-                    const waitTime = Math.pow(2, retryCount) * 3000;
-                    console.warn(`   ⚠️ [GEMINI 503] Alta Demanda. Tentativa ${retryCount + 1}/5 em ${waitTime}ms...`);
+                // --- TRATAMENTO 503 / 5xx: Sobrecarga do servidor Gemini (mantém tempo total < LOCK_TTL_MS de 90s) ---
+                if ((is503 || isTransientServerOrNet) && retryCount < 3) {
+                    const waitTime = Math.pow(2, retryCount) * 3000; // 3s -> 6s -> 12s (total 21s)
+                    console.warn(`   ⚠️ [GEMINI ${err.status || 'NET'}] Instabilidade transitória. Tentativa ${retryCount + 1}/3 em ${waitTime}ms...`);
                     await delay(waitTime);
 
-                    // Na 3ª tentativa, downgrade para modelo mais leve
-                    if (retryCount === 2) {
+                    if (retryCount === 1 && activeModel !== fallbackLiteModel) {
                         console.warn(`   🔄 [GEMINI] Downgrade para ${fallbackLiteModel} por sobrecarga persistente.`);
                         activeModel = fallbackLiteModel;
                     }
                     return generateWithRetry(currentContents, retryCount + 1);
                 }
 
+                if (is503 || isTransientServerOrNet) {
+                    // Esgotou retries no Gemini — aciona Camada 3 (Fallback Multi-Provedor) ainda dentro da janela do lock
+                    const fallback5xx = await callFallbackLLM({
+                        systemInstruction,
+                        contents: currentContents,
+                        temperature: 0.5,
+                        maxTokens: 900
+                    });
+                    if (fallback5xx?.text) {
+                        return { text: fallback5xx.text, functionCalls: null, candidates: [] };
+                    }
+                    return null;
+                }
+
                 // --- 🛡️ TRATAMENTO 429: Rate Limit (CRÍTICO - ANTI-QUEDA) ---
-                // Backoff severo: 15s → 30s → 90s (3 tentativas máximas)
-                // NUNCA relança o erro. Se esgotar, retorna null para não matar a fila.
-                if (is429 && retryCount < 3) {
-                    const waitTime = retryCount === 0 ? 15000 : retryCount === 1 ? 30000 : 90000;
-                    console.warn(`   🚫 [GEMINI 429] Rate Limit atingido. Aguardando ${waitTime / 1000}s (Tentativa ${retryCount + 1}/3)...`);
+                // Backoff calibrado para não estourar LOCK_TTL_MS (90s): 8s -> 16s (total 24s) -> downgrade Lite -> Camada 3
+                if (is429 && retryCount < 2) {
+                    const waitTime = retryCount === 0 ? 8000 : 16000;
+                    console.warn(`[WARN] [GEMINI 429] Rate Limit atingido. Aguardando ${waitTime / 1000}s (Tentativa ${retryCount + 1}/2)...`);
                     Logger.warn?.('sentinel', `Rate Limit 429 atingido`, { tentativa: retryCount + 1, aguardo_ms: waitTime }, company_id);
                     await delay(waitTime);
                     return generateWithRetry(currentContents, retryCount + 1);
                 }
 
                 if (is429) {
-                    // Esgotou todas as tentativas de 429: tenta fallback para modelo Lite (quota separada).
+                    // Tenta fallback para modelo Lite (quota separada) com 1 tentativa rápida
                     if (activeModel !== fallbackLiteModel) {
-                        console.warn(`   🔄 [GEMINI 429] Tentando fallback para ${fallbackLiteModel} (quota separada)...`);
+                        console.warn(`[WARN] [GEMINI 429] Tentando fallback para ${fallbackLiteModel} (quota separada)...`);
                         activeModel = fallbackLiteModel;
-                        await delay(5000); // Pausa curta antes de tentar o modelo alternativo
-                        return generateWithRetry(currentContents, 0); // Reinicia contagem de retries com novo modelo
+                        await delay(3000);
+                        return generateWithRetry(currentContents, 1);
                     }
-                    // Se já está no modelo Lite e ainda está em 429, desiste:
-                    console.error(`   ❌ [GEMINI 429] Rate Limit persistente em ambos os modelos. Abortando sem derrubar a fila.`);
-                    Logger.error?.('sentinel', `Rate Limit 429 Fatal (ambos modelos)`, { aviso: 'Resposta abortada silenciosamente.' }, company_id);
+                    // 🛡️ CAMADA 3: ambos os modelos Gemini em 429 → provedor OpenAI-compatible de emergência
+                    const fallback429 = await callFallbackLLM({
+                        systemInstruction,
+                        contents: currentContents,
+                        temperature: 0.5,
+                        maxTokens: 900
+                    });
+                    if (fallback429?.text) {
+                        return { text: fallback429.text, functionCalls: null, candidates: [] };
+                    }
+
+                    console.error(`[ERROR] [GEMINI 429] Rate Limit persistente em todos os modelos e sem fallback disponível.`);
+                    Logger.error?.('sentinel', `Rate Limit 429 Fatal (todos modelos)`, { aviso: 'Resposta adiada para Recovery Watchdog.' }, company_id);
                     return null;
                 }
 
@@ -928,9 +1033,17 @@ export const internalProcessAI = async (messageData) => {
                     }
                     else if (call.name === 'transfer_to_human') {
                         await aiStateStore.pauseAI(company_id, contactKey, 'ai_handoff');
+                        await aiStateStore.clearActiveAgentSession?.(company_id, contactKey).catch?.(() => {});
                         const reportingPhones = agent.tools_config?.reporting_phones || [];
                         await handoffAndReport(company_id, lead.id, remote_jid, call.args.summary, call.args.reason, reportingPhones);
-                        console.log("   🛑 Chat transferido para humano (IA pausada no Redis).");
+                        const processedIdsHandoff = Array.isArray(messageData.batchedIds) && messageData.batchedIds.length > 0
+                            ? Array.from(new Set([...messageData.batchedIds, id].filter(Boolean)))
+                            : [id];
+                        await supabase.from('messages')
+                            .update({ ai_processed: true, ai_error: null })
+                            .in('whatsapp_id', processedIdsHandoff)
+                            .eq('company_id', company_id);
+                        console.log("   🛑 Chat transferido para humano (IA pausada no Redis e mensagens marcadas).");
                         return; // Encerra a IA imediatamente, humano assumiu
                     }
                     else if (call.name === 'search_files') {
@@ -983,16 +1096,9 @@ export const internalProcessAI = async (messageData) => {
             finalReply = finalReply.replace(/\[(DISCARD_LEAD|STOP_CADENCE)\]/gi, '').trim();
         }
 
-        // 🤖 [MOTOR HÍBRIDO — BOT EXECUTOR] Expande comandos [BOT_STEP: ID] para o texto oficial
+        // Sanitização defensiva: remove eventual tag residual [BOT_STEP: ...] para a IA sempre enviar fala 100% autêntica
         if (finalReply && /\[BOT_STEP:\s*[A-Z0-9_]+\]/i.test(finalReply)) {
-            const expanded = expandBotStepCommands(finalReply, agent, {
-                leadName: lead?.name || '',
-                companyName: lead?.company_name || ''
-            });
-            if (expanded.expandedSteps.length > 0) {
-                console.log(`   🤖 [BOT_STEP] IA comandou etapa(s) [${expanded.expandedSteps.join(', ')}] — texto oficial expandido pelo Bot local.`);
-                finalReply = expanded.text;
-            }
+            finalReply = finalReply.replace(/\[BOT_STEP:\s*[A-Z0-9_]+\]/gi, '').trim();
         }
 
         // Marca cadência ativa deste lead como 'replied' (IA assumiu o atendimento) ou 'discarded' (recusa)
@@ -1310,18 +1416,21 @@ export const internalProcessAI = async (messageData) => {
             }
         }
     } finally {
-        clearTimeout(lockTimer);
-        processingLock.delete(lockKey);
-        processingLock.delete(originalLockJid);
-        if (remote_jid !== originalLockJid) {
-            processingLock.delete(remote_jid);
+        releaseContactLock(lockKey, lockToken);
+
+        // 🚀 Se chegaram mensagens do mesmo lead durante o turno, processa imediatamente sem erro/vácuo!
+        const pendingNext = pendingAfterLock.get(lockKey);
+        if (pendingNext) {
+            pendingAfterLock.delete(lockKey);
+            setImmediate(() => {
+                internalProcessAI(pendingNext).catch((e) => {
+                    console.error(`[ERROR] [SENTINEL] Falha na continuação pendente de ${lockKey}: ${e?.message || e}`);
+                });
+            });
         }
     }
 };
 
-// 🛡️ O FIM DOS TIMEOUTS E MEMORY LOCKS
 export const startSentinel = () => {
-    // startSentinel mantido por compatibilidade de boot do server.js
-    // Mas agora não escuta o EventBus (isso foi offloadado pra aiQueue.js via BullMQ/import em runtime)
-    console.log("🟢 [SENTINEL] Inteligência Artificial pronta e disponível (Modo Async Queue)!");
+    console.log(`[INFO] [SENTINEL] Inteligência Artificial pronta (Modo Execução Direta no Baileys + LeadTracker O(1)).`);
 };

@@ -28,7 +28,7 @@ export const listFlows = async (req, res) => {
         const companyId = req.user?.companyId || req.companyId;
         const { data, error } = await supabase
             .from('campaign_flows')
-            .select('id, name, description, objective, status, version, session_id, anti_ban_config, orchestrator_enabled, recurrence_config, next_run_at, last_run_at, metrics, last_audited_at, created_at, updated_at')
+            .select('id, name, description, objective, status, version, nodes, session_id, anti_ban_config, orchestrator_enabled, recurrence_config, next_run_at, last_run_at, metrics, last_audited_at, created_at, updated_at')
             .eq('company_id', companyId)
             .neq('status', 'archived')
             .order('updated_at', { ascending: false });
@@ -149,7 +149,7 @@ export const updateFlow = async (req, res) => {
 
         if (fetchErr || !existing) return res.status(404).json({ error: 'Fluxo não encontrado.' });
 
-        const { change_summary, ...updates } = parsed.data;
+        const { change_summary, skip_version_snapshot, ...updates } = parsed.data;
         const nextNodes = updates.nodes ?? existing.nodes;
         const nextEdges = updates.edges ?? existing.edges;
         const nextStatus = updates.status ?? existing.status;
@@ -162,13 +162,14 @@ export const updateFlow = async (req, res) => {
         }
 
         const graphChanged = updates.nodes !== undefined || updates.edges !== undefined;
-        const nextVersion = graphChanged ? (existing.version || 1) + 1 : (existing.version || 1);
+        const shouldVersion = graphChanged && !skip_version_snapshot;
+        const nextVersion = shouldVersion ? (existing.version || 1) + 1 : (existing.version || 1);
 
         const recMeta = extractFlowRecurrence(nextNodes, nextStatus);
 
         const { data: updated, error: updErr } = await supabase
             .from('campaign_flows')
-            .update({ ...updates, ...recMeta, version: nextVersion })
+            .update({ ...updates, ...recMeta, version: nextVersion, updated_at: new Date().toISOString() })
             .eq('id', id)
             .eq('company_id', companyId)
             .select()
@@ -176,7 +177,7 @@ export const updateFlow = async (req, res) => {
 
         if (updErr) throw updErr;
 
-        if (graphChanged) {
+        if (shouldVersion) {
             await supabase.from('campaign_flow_versions').insert({
                 company_id: companyId,
                 flow_id: id,
@@ -344,19 +345,54 @@ export const enrollLeads = async (req, res) => {
             return res.status(400).json({ error: 'Fluxo inválido', details: check.errors });
         }
 
-        let query = supabase.from('leads').select('id, name, phone').eq('company_id', companyId).not('phone', 'is', null);
+        const hasExplicitFilter = Boolean(
+            parsed.data.lead_ids?.length ||
+            parsed.data.stage_id ||
+            parsed.data.target_tags?.length ||
+            req.body?.enroll_all_active === true
+        );
+        if (!hasExplicitFilter) {
+            return res.status(400).json({
+                error: 'Selecione pelo menos 1 filtro (leads, etapa ou tags) ou confirme o envio para toda a base ativa.'
+            });
+        }
+
+        let query = supabase
+            .from('leads')
+            .select('id, name, phone, tags, status')
+            .eq('company_id', companyId)
+            .not('phone', 'is', null)
+            .neq('status', 'archived');
+
         if (parsed.data.lead_ids?.length) {
             query = query.in('id', parsed.data.lead_ids);
-        } else if (parsed.data.stage_id) {
+        }
+        if (parsed.data.stage_id) {
             query = query.eq('pipeline_stage_id', parsed.data.stage_id);
-        } else if (parsed.data.target_tags?.length) {
+        }
+        if (parsed.data.target_tags?.length) {
             query = query.overlaps('tags', parsed.data.target_tags);
         }
 
-        const { data: leads, error } = await query.limit(1000);
+        const { data: rawLeads, error } = await query.limit(1000);
         if (error) throw error;
 
-        if (!leads || leads.length === 0) {
+        // Exclui OPT_OUT / DESCARTADO_IA e deduplica por telefone canônico BR (nunca duplica lead)
+        const seenCanon = new Set();
+        const leads = (rawLeads || []).filter((l) => {
+            const tags = Array.isArray(l.tags) ? l.tags : [];
+            if (tags.includes('OPT_OUT') || tags.includes('DESCARTADO_IA')) return false;
+            const digits = String(l.phone || '').replace(/\D/g, '');
+            if (digits.length < 10) return false;
+            const canon = (digits.startsWith('55') && digits.length === 13 && digits[4] === '9')
+                ? digits.slice(0, 4) + digits.slice(5)
+                : digits;
+            if (seenCanon.has(canon)) return false;
+            seenCanon.add(canon);
+            return true;
+        });
+
+        if (leads.length === 0) {
             return res.status(400).json({ error: 'Nenhum lead elegível encontrado para este filtro.' });
         }
 

@@ -301,19 +301,94 @@ router.post("/ai/prompt-helper", async (req, res) => {
     }
 });
 
-// A partir daqui todas as rotas operam em uma sessão específica do WhatsApp
-router.use(requireSessionTenant);
+// 📄 [RAG REAL] Extrai texto real de documentos (.txt/.md/.csv/.json/.pdf/.docx) para a Base de Conhecimento dos Agentes
+router.post("/ai/extract-file", async (req, res) => {
+    try {
+        const companyId = req.user.companyId;
+        const { url, fileName, mimeType } = req.body || {};
+        if (!url || typeof url !== 'string') {
+            return res.status(400).json({ error: "URL do arquivo é obrigatória." });
+        }
+
+        const { assertSafeExternalUrlWithDns } = await import("../utils/urlGuard.js");
+        await assertSafeExternalUrlWithDns(url);
+
+        const axios = (await import("axios")).default;
+        const response = await axios.get(url, {
+            responseType: 'arraybuffer',
+            timeout: 25000,
+            maxRedirects: 0,
+            maxContentLength: 10 * 1024 * 1024,
+            maxBodyLength: 10 * 1024 * 1024,
+        });
+
+        const buf = Buffer.from(response.data);
+        const lowerName = String(fileName || '').toLowerCase();
+        const lowerMime = String(mimeType || response.headers['content-type'] || '').toLowerCase();
+
+        // 1. Arquivos de texto puro (.txt, .md, .csv, .json) -> extração instantânea local
+        if (
+            lowerMime.startsWith('text/') ||
+            lowerMime.includes('json') ||
+            /\.(txt|md|csv|json)$/i.test(lowerName)
+        ) {
+            const text = buf.toString('utf8').replace(/\u0000/g, '').trim().slice(0, 15000);
+            return res.json({ text, method: 'utf8' });
+        }
+
+        // 2. PDF / DOCX / Imagens de tabela -> usa Gemini BYOK da empresa para extração fiel do conteúdo
+        const { data: company } = await supabase
+            .from('companies')
+            .select('ai_config')
+            .eq('id', companyId)
+            .maybeSingle();
+
+        const apiKey = company?.ai_config?.apiKey;
+        if (!apiKey) {
+            return res.json({ text: '', method: 'skipped_no_api_key' });
+        }
+
+        const { GoogleGenAI } = await import("@google/genai");
+        const ai = new GoogleGenAI({ apiKey });
+        const primaryModel = company?.ai_config?.model || 'gemini-3.6-flash';
+        const effectiveMime = lowerName.endsWith('.pdf')
+            ? 'application/pdf'
+            : (lowerMime.split(';')[0] || 'application/octet-stream');
+
+        const extractContents = [{
+            role: 'user',
+            parts: [
+                { inlineData: { mimeType: effectiveMime, data: buf.toString('base64') } },
+                { text: 'Extraia TODO o conteúdo textual relevante deste documento (preços, regras, FAQs, especificações, procedimentos) em texto limpo e organizado em português, sem inventar nada. Limite: 12000 caracteres.' }
+            ]
+        }];
+
+        let result;
+        try {
+            result = await ai.models.generateContent({ model: primaryModel, contents: extractContents });
+        } catch {
+            result = await ai.models.generateContent({ model: 'gemini-3.5-flash-lite', contents: extractContents });
+        }
+
+        return res.json({ text: String(result?.text || '').trim().slice(0, 15000), method: 'gemini' });
+    } catch (e) {
+        console.error("❌ [EXTRACT-FILE] Erro:", e?.message || e);
+        return res.status(500).json({ error: e?.message || "Falha ao extrair texto do arquivo." });
+    }
+});
+
+// A partir daqui cada rota valida tenant da sessão individualmente (evita req.params vazio em router.use)
 
 // Grupos
-router.post("/group/create", createGroup);
-router.post("/group/update", updateGroup); 
-router.post("/group/metadata", getGroupMetadata); // NOVO
+router.post("/group/create", requireSessionTenant, createGroup);
+router.post("/group/update", requireSessionTenant, updateGroup); 
+router.post("/group/metadata", requireSessionTenant, getGroupMetadata); // NOVO
 
 // Comunidades
-router.post("/community/create", createCommunity);
+router.post("/community/create", requireSessionTenant, createCommunity);
 
 // Catálogo
-router.post("/catalog/sync", syncCatalog);
+router.post("/catalog/sync", requireSessionTenant, syncCatalog);
 
 // Testes de Stress e IA (Apenas Donos/Admins)
 const requireAdminRole = (req, res, next) => {
@@ -322,15 +397,15 @@ const requireAdminRole = (req, res, next) => {
     }
     next();
 };
-router.post("/stress/campaign", requireAdminRole, triggerStressTest);
-router.post("/stress/ai", requireAdminRole, triggerAITest);
+router.post("/stress/campaign", requireSessionTenant, requireAdminRole, triggerStressTest);
+router.post("/stress/ai", requireSessionTenant, requireAdminRole, triggerAITest);
 
 // ⚠️ [STUB] getSyncStatus não implementado no controller — rota reservada para futura implementação
-router.get('/instances/:sessionId/sync-status', (req, res) => {
+router.get('/instances/:sessionId/sync-status', requireSessionTenant, (req, res) => {
     res.status(501).json({ error: 'sync-status não implementado neste servidor.' });
 });
 
 // 🛡️ [NOVO] Rota para Refresh Manual de Foto de Perfil
-router.post('/contact/refresh-pic', refreshContactPic);
+router.post('/contact/refresh-pic', requireSessionTenant, refreshContactPic);
 
 export default router;

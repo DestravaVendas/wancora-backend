@@ -1,4 +1,4 @@
-import { sessions } from './connection.js';
+import { sessions, cacheSentMessage } from './connection.js';
 import { delay, generateWAMessageFromContent, prepareWAMessageMedia, proto } from 'baileys';
 import { Sticker, StickerTypes } from 'wa-sticker-formatter';
 import { normalizeJid } from '../../utils/wppParsers.js';
@@ -7,6 +7,7 @@ import { convertAudioToOpus } from '../../utils/audioConverter.js';
 import { transcribeAudio } from '../../services/ai/transcriber.js';
 import { getFileBuffer } from '../../services/google/driveService.js';
 import { aiStateStore } from '../ai/aiStateStore.js';
+import { leadTracker } from '../tracking/leadTracker.js';
 import getRedisClient from '../redisClient.js';
 import { createClient } from "@supabase/supabase-js";
 import crypto from 'crypto';
@@ -271,7 +272,7 @@ export const sendMessage = async ({
             // --- CÁLCULO DE DELAY ANTI-BAN (MARGENS HUMANAS REAIS) ---
             // Envio humano direto pela tela do Wancora CRM (origin === 'human_web') é imediato:
             // o atendente já digitou no teclado e não pode ficar preso 15-45s (evita também timeout no proxy do Netlify).
-            if (origin !== 'human_web') {
+            if (origin !== 'human_web' && !timingConfig?.skip_presence) {
                 const minDelay = timingConfig?.min_delay_seconds
                     ? timingConfig.min_delay_seconds * 1000
                     : 15000; // Padrão mínimo: 15s entre envios
@@ -688,9 +689,47 @@ export const sendMessage = async ({
                     break;
                 }
 
-                case 'document':
-                    sentMsg = await sock.sendMessage(jid, { document: toMediaSource(url), mimetype: mimetype || 'application/pdf', fileName: fileName || 'documento', caption: caption }, sendOpts);
+                case 'document': {
+                    const inferDocumentMime = (fName, mediaUrl) => {
+                        const raw = String(fName || (typeof mediaUrl === 'string' ? mediaUrl.split('?')[0] : '') || '').toLowerCase();
+                        const ext = raw.includes('.') ? raw.split('.').pop() : '';
+                        const map = {
+                            html: 'text/html',
+                            htm: 'text/html',
+                            pdf: 'application/pdf',
+                            doc: 'application/msword',
+                            docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+                            xls: 'application/vnd.ms-excel',
+                            xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+                            ppt: 'application/vnd.ms-powerpoint',
+                            pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+                            csv: 'text/csv',
+                            txt: 'text/plain',
+                            json: 'application/json',
+                            xml: 'application/xml',
+                            zip: 'application/zip',
+                            rar: 'application/vnd.rar',
+                            png: 'image/png',
+                            jpg: 'image/jpeg',
+                            jpeg: 'image/jpeg',
+                            webp: 'image/webp',
+                            mp4: 'video/mp4',
+                            mp3: 'audio/mpeg',
+                        };
+                        return map[ext] || 'application/octet-stream';
+                    };
+                    const resolvedMime = (mimetype && mimetype !== 'application/octet-stream')
+                        ? mimetype
+                        : inferDocumentMime(fileName, url);
+                    const resolvedFileName = fileName || (typeof url === 'string' ? decodeURIComponent(url.split('?')[0].split('/').pop() || 'documento') : 'documento');
+                    sentMsg = await sock.sendMessage(jid, {
+                        document: toMediaSource(url),
+                        mimetype: resolvedMime,
+                        fileName: resolvedFileName,
+                        caption: caption
+                    }, sendOpts);
                     break;
+                }
 
                 case 'sticker':
                     try {
@@ -787,9 +826,32 @@ export const sendMessage = async ({
                     sentMsg = await sock.sendMessage(jid, { text: content || "" }, sendOpts);
             }
 
+            // Padrão Evolution API: armazena proto.Message em RAM para retry instantâneo de Bad MAC (getMessage)
+            if (sentMsg?.key?.id && sentMsg?.message) {
+                cacheSentMessage(sentMsg);
+            }
+
             // Confirma também o ID real retornado pelo Baileys (cobre relayMessage/PIX/poll/card)
             if (origin !== 'human_web' && sentMsg?.key?.id && sentMsg.key.id !== preMessageId) {
                 await aiStateStore.markAiSent(sessionId, sentMsg.key.id, origin);
+            }
+
+            // 🎯 [LEAD TRACKER] Registra TODA mensagem enviada (IA, Campanha, Humano Web, Agenda) com tracking_code
+            if (companyId && sentMsg?.key?.id && !jid.includes('@g.us')) {
+                const displayBody = content || caption || (type === 'document' && fileName ? fileName : `[${type}]`);
+                leadTracker.recordMessage(companyId, {
+                    remote_jid: jid,
+                    jid: !jid.includes('@lid') ? jid : null,
+                    lid: jid.includes('@lid') ? jid : null,
+                    phone: !jid.includes('@lid') ? jid.split('@')[0].replace(/\D/g, '') : null,
+                    session_id: sessionId,
+                    whatsapp_id: sentMsg.key.id,
+                    direction: 'out',
+                    origin: origin || 'system',
+                    content: displayBody,
+                    message_type: type || 'text',
+                    timestamp: new Date()
+                });
             }
 
             // Espelho visual no Chat: mensagens enviadas por Campanhas, IA ou Agenda são gravadas

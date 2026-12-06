@@ -20,6 +20,17 @@ export const flowQueue = redisConnection
     ? new Queue('flow_execution_queue', { connection: redisConnection })
     : null;
 
+if (flowQueue && typeof flowQueue.on === 'function') {
+    let lastFlowQueueErr = 0;
+    flowQueue.on('error', (err) => {
+        const now = Date.now();
+        if (now - lastFlowQueueErr > 30000) {
+            lastFlowQueueErr = now;
+            console.error(`[CRITICAL] [FLOW QUEUE] Erro na fila: ${err?.message || err}`);
+        }
+    });
+}
+
 // Registro extensível de executores para nós avançados (Etapa 4: ai_agent, drive_catalog, multi_links, sales_round_robin, etc.)
 const customNodeExecutors = new Map();
 export const registerNodeExecutor = (nodeType, executorFn) => {
@@ -207,20 +218,23 @@ const executeDispatchBlocks = async ({ node, flow, run, sessionId }) => {
     const dailyLimit = Math.max(1, Number(antiBan.daily_limit || 200));
     const redis = getRedisClient();
     if (redis && redis.status === 'ready') {
-        const today = new Date().toISOString().slice(0, 10);
+        // Usa data local BRT (evita reset às 21h) e não incrementa stepCount ao aguardar próximo dia
+        const tz = antiBan.timezone || 'America/Sao_Paulo';
+        const today = new Intl.DateTimeFormat('en-CA', { timeZone: tz }).format(new Date());
         const dailyKey = `flow:daily:${run.company_id}:${flow.id}:${today}`;
-        const countToday = await redis.incr(dailyKey);
-        if (countToday === 1) await redis.expire(dailyKey, 90000);
-        if (countToday > dailyLimit) {
+        const currentToday = Number(await redis.get(dailyKey) || 0);
+        if (currentToday >= dailyLimit) {
             const tomorrowMs = getNextAllowedWindowDelayMs({ days_of_week: [0, 1, 2, 3, 4, 5, 6], start_hour: '08:30', end_hour: '08:31' });
-            const delayNextDay = Math.max(tomorrowMs, 3600 * 1000);
+            const delayNextDay = Math.max(tomorrowMs, 6 * 3600 * 1000);
             await supabase.from('campaign_flow_runs').update({
                 status: 'waiting_delay',
                 resume_at: new Date(Date.now() + delayNextDay)
             }).eq('id', run.id);
-            await enqueueFlowStep({ runId: run.id, flowId: flow.id, companyId: run.company_id, nodeId: node.id, stepCount: (run.step_count || 1) + 1, delayMs: delayNextDay });
+            await enqueueFlowStep({ runId: run.id, flowId: flow.id, companyId: run.company_id, nodeId: node.id, stepCount: run.step_count || 1, delayMs: delayNextDay });
             return { waiting: true, summary: { daily_limit_reached: dailyLimit } };
         }
+        const countToday = await redis.incr(dailyKey);
+        if (countToday === 1) await redis.expire(dailyKey, 90000);
     }
 
     const timingConfig = {
@@ -938,17 +952,24 @@ export const matchAndTriggerKeywordFlows = async ({ companyId, remoteJid, text, 
         if (!matched) continue;
 
         const cleanPhone = String(remoteJid).split('@')[0].replace(/\D/g, '');
+        const phoneVariants = [cleanPhone];
+        if (cleanPhone.startsWith('55') && cleanPhone.length === 13 && cleanPhone[4] === '9') {
+            phoneVariants.push(cleanPhone.slice(0, 4) + cleanPhone.slice(5));
+        } else if (cleanPhone.startsWith('55') && cleanPhone.length === 12) {
+            phoneVariants.push(cleanPhone.slice(0, 4) + '9' + cleanPhone.slice(4));
+        }
         const { data: lead } = await supabase
             .from('leads')
             .select('id, name, phone')
             .eq('company_id', companyId)
-            .eq('phone', cleanPhone)
+            .in('phone', phoneVariants)
+            .limit(1)
             .maybeSingle();
 
         await enrollLeadInFlow({
             companyId,
             flow,
-            lead: { id: lead?.id || null, name: lead?.name || pushName || 'Cliente', phone: cleanPhone, jid: remoteJid }
+            lead: { id: lead?.id || null, name: lead?.name || pushName || 'Cliente', phone: lead?.phone || cleanPhone, jid: remoteJid }
         });
         return { triggered: true, flowId: flow.id };
     }
@@ -957,28 +978,58 @@ export const matchAndTriggerKeywordFlows = async ({ companyId, remoteJid, text, 
 };
 
 // =============================================================================
-// WORKER BULLMQ DA FILA DE FLUXOS (Escalável para centenas de empresas simultâneas)
+// WORKER BULLMQ DA FILA DE FLUXOS (Conexão dedicada — nunca trava singleton Redis!)
 // =============================================================================
 
 let flowWorker = null;
 const serverRole = process.env.SERVER_ROLE || 'monolith';
 if (redisConnection && (serverRole === 'monolith' || serverRole === 'worker')) {
+    const workerRedisConnection = typeof redisConnection.duplicate === 'function'
+        ? redisConnection.duplicate({ maxRetriesPerRequest: null })
+        : redisConnection;
+
+    let lastFlowWorkerErrLog = 0;
+    if (workerRedisConnection !== redisConnection && typeof workerRedisConnection.on === 'function') {
+        workerRedisConnection.on('error', (err) => {
+            const now = Date.now();
+            if (now - lastFlowWorkerErrLog > 30000) {
+                lastFlowWorkerErrLog = now;
+                console.error(`[CRITICAL] [FLOW WORKER REDIS] Erro de conexão: ${err?.message || err}`);
+            }
+        });
+    }
+
     flowWorker = new Worker('flow_execution_queue', async (job) => {
         if (job.name === 'execute_node') {
             await executeFlowNode(job.data);
         }
     }, {
-        connection: redisConnection,
+        connection: workerRedisConnection,
         concurrency: Number(process.env.FLOW_WORKER_CONCURRENCY) || 15
     });
 
     flowWorker.on('failed', (job, err) => {
-        console.error(`❌ [FLOW WORKER] Job ${job?.id} falhou:`, err?.message);
+        const msg = err?.message || String(err);
+        if (msg.includes('Missing key for job') || msg.includes('could not renew lock')) {
+            const now = Date.now();
+            if (now - lastFlowWorkerErrLog > 30000) {
+                lastFlowWorkerErrLog = now;
+                console.warn(`[WARN] [FLOW WORKER] Instabilidade transitória de lock/Redis (job ${job?.id}): ${msg}`);
+            }
+            return;
+        }
+        console.error(`[ERROR] [FLOW WORKER] Job ${job?.id} falhou: ${msg}`);
     });
     flowWorker.on('error', (err) => {
-        console.error('❌ [FLOW WORKER] Erro interno:', err?.message);
+        const now = Date.now();
+        if (now - lastFlowWorkerErrLog > 30000) {
+            lastFlowWorkerErrLog = now;
+            const msg = err?.message || String(err);
+            const level = (msg.includes('ECONNREFUSED') || msg.includes('ETIMEDOUT')) ? 'CRITICAL' : 'WARN';
+            console.error(`[${level}] [FLOW WORKER] Erro interno: ${msg}`);
+        }
     });
-    console.log('⚡ [FLOW ENGINE] Worker BullMQ `flow_execution_queue` ativo!');
+    console.log('[INFO] [FLOW ENGINE] Worker BullMQ `flow_execution_queue` ativo!');
 }
 
 export { flowWorker };

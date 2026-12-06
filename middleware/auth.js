@@ -39,16 +39,35 @@ export const requireAuth = async (req, res, next) => {
         }
 
         // Injeta empresa e role confiáveis do banco na requisição
-        req.user.companyId = profile.company_id;
-        req.user.role = profile.role;
-        req.companyId = profile.company_id;
+        let activeCompanyId = profile.company_id;
+        let activeRole = profile.role;
+        let activePermissions = null;
 
-        // Se o cliente forneceu companyId, este DEVE ser idêntico ao do perfil associado
+        // Se o cliente forneceu companyId diferente do principal, valida em company_memberships (Multi-Workspace)
         const clientCompanyId = req.body?.companyId || req.query?.companyId || req.headers['x-company-id'];
         if (clientCompanyId && clientCompanyId !== profile.company_id) {
-            console.warn(`🚨 [SECURITY] Tentativa de acesso cruzado! User: ${user.id} -> Tentou acessar: ${clientCompanyId} | Empresa Real: ${profile.company_id}`);
-            return res.status(403).json({ error: "Acesso negado a esta organização." });
+            const { data: membership, error: memErr } = await supabase
+                .from('company_memberships')
+                .select('company_id, role, permissions, status')
+                .eq('user_id', user.id)
+                .eq('company_id', clientCompanyId)
+                .eq('status', 'active')
+                .maybeSingle();
+
+            if (!memErr && membership) {
+                activeCompanyId = membership.company_id;
+                activeRole = membership.role;
+                activePermissions = membership.permissions || null;
+            } else {
+                console.warn(`🚨 [SECURITY] Tentativa de acesso cruzado! User: ${user.id} -> Tentou acessar: ${clientCompanyId} | Empresa Real: ${profile.company_id}`);
+                return res.status(403).json({ error: "Acesso negado a esta organização." });
+            }
         }
+
+        req.user.companyId = activeCompanyId;
+        req.user.role = activeRole;
+        req.user.permissions = activePermissions;
+        req.companyId = activeCompanyId;
 
         next();
     } catch (e) {
@@ -58,14 +77,17 @@ export const requireAuth = async (req, res, next) => {
 };
 
 export const requireSessionTenant = async (req, res, next) => {
-    const sessionId = req.body.sessionId || req.params.sessionId || req.query.sessionId;
-    
-    if (!sessionId) {
-        return res.status(400).json({ error: "O parâmetro sessionId é obrigatório para esta rota." });
-    }
-
     try {
-        const companyId = req.user.companyId;
+        const sessionId = req.body?.sessionId || req.params?.sessionId || req.query?.sessionId;
+
+        if (!sessionId) {
+            return res.status(400).json({ error: "O parâmetro sessionId é obrigatório para esta rota." });
+        }
+
+        const companyId = req.user?.companyId;
+        if (!companyId) {
+            return res.status(403).json({ error: "Organização não identificada na requisição." });
+        }
 
         // Verifica no banco de dados se a sessão pertence à empresa do usuário
         const { data: instance, error } = await supabase

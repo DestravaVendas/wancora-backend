@@ -23,19 +23,18 @@ export const connectDrive = async (req, res) => {
 };
 
 export const callbackDrive = async (req, res) => {
-    const { code, state } = req.query; 
+    const { code, state } = req.query;
+    const frontendBaseUrl = (process.env.FRONTEND_URL || 'https://wancora-crm.netlify.app').replace(/\/+$/, '');
     try {
         if (!code || !state) throw new Error(`Parâmetros inválidos do Google.`);
         const companyId = verifyOAuthState(state);
         const userInfo = await handleAuthCallback(code, companyId);
         syncDriveFiles(companyId).catch(err => Logger.error('cloud', 'Initial Sync Error', { error: err.message, stack: err.stack }, companyId));
-        const host = req.get('host');
-        let frontendBaseUrl = (host.includes('localhost') || host.includes('127.0.0.1')) ? 'http://localhost:3000' : (process.env.FRONTEND_URL || 'https://wancora-crm.netlify.app');
-        if (frontendBaseUrl.endsWith('/')) frontendBaseUrl = frontendBaseUrl.slice(0, -1);
         res.redirect(`${frontendBaseUrl}/cloud?google=success&email=${encodeURIComponent(userInfo.email)}`);
     } catch (e) {
         Logger.error('cloud', 'Callback Auth Failed', { error: e.message, stack: e.stack });
-        res.status(403).send(`Erro na autenticação: ${e.message}`);
+        // Evita XSS refletido: nunca envia e.message como HTML
+        res.redirect(`${frontendBaseUrl}/cloud?google=error`);
     }
 };
 

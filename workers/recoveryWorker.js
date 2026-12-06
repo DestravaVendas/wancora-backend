@@ -16,9 +16,10 @@
 
 import { createClient } from '@supabase/supabase-js';
 import { Logger } from '../utils/logger.js';
-import { aiQueue, enqueueAIAfterDebounce } from '../services/scheduler/aiQueue.js';
-import { internalProcessAI, detectAutomatedOrBotMessage } from '../services/scheduler/sentinel.js';
+import { enqueueAIAfterDebounce } from '../services/scheduler/aiQueue.js';
+import { detectAutomatedOrBotMessage } from '../services/scheduler/sentinel.js';
 import { aiStateStore } from '../services/ai/aiStateStore.js';
+import { leadTracker } from '../services/tracking/leadTracker.js';
 import getRedisClient from '../services/redisClient.js';
 
 const supabase = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_KEY, {
@@ -26,12 +27,12 @@ const supabase = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_KEY
 });
 
 // --- CONSTANTES DE TIMING ---
-const FIRST_RUN_DELAY_MS           = 35 * 1000;          // 1ª varredura 35s após boot
-const WATCHDOG_INTERVAL_MS         = 2  * 60 * 1000;     // Roda a cada 2 minutos
-const MIN_UNANSWERED_AGE_MS        = 90 * 1000;          // Mínimo: 90s (respeita debounce em tempo real)
-const RECENT_CONVERSATION_WINDOW_MS = 3 * 60 * 60 * 1000; // Últimas 3 horas de conversas recentes
-const MAX_RECOVERY_ATTEMPTS        = 2;                  // Máximo de tentativas por mensagem
-const RECOVERY_TTL_SECONDS         = 4  * 60 * 60;       // TTL 4h na trava anti-loop
+const FIRST_RUN_DELAY_MS            = 35 * 1000;           // 1ª varredura 35s após boot
+const WATCHDOG_INTERVAL_MS          = 2  * 60 * 1000;      // Roda a cada 2 minutos
+const MIN_UNANSWERED_AGE_MS         = 60 * 1000;           // Mínimo: 60s (respeita debounce de 4s em tempo real)
+const RECENT_CONVERSATION_WINDOW_MS = 12 * 60 * 60 * 1000; // Últimas 12 horas (retomada pós-desconexão longa)
+const MAX_RECOVERY_ATTEMPTS         = 3;                   // Máximo de tentativas por mensagem
+const RECOVERY_TTL_SECONDS          = 14 * 60 * 60;        // TTL 14h na trava anti-loop
 
 const SKIP_AI_ERRORS = new Set([
     'BOT_DETECTED',
@@ -125,16 +126,12 @@ const requeueMessage = async (msg) => {
             transcription: msg.transcription || null,
             created_at:    msg.created_at,
             session_id:    msg.session_id,
-            is_recovery:   true // Bypassa o guard de 180s no Sentinel (aceita até 4h)
+            tracking_code: msg.tracking_code || null,
+            is_recovery:   true // Aceita retomada de conversas de até 12h no vácuo
         };
 
-        if (aiQueue) {
-            await enqueueAIAfterDebounce(payload);
-            console.log(`🔄 [ANTI-VÁCUO] Conversa recuperada e enfileirada: ${resolvedJid} (msg ${msg.whatsapp_id})`);
-        } else {
-            console.warn(`⚠️ [ANTI-VÁCUO] Sem Redis. Executando recovery direto para ${resolvedJid}.`);
-            await internalProcessAI(payload);
-        }
+        await enqueueAIAfterDebounce(payload);
+        console.log(`[INFO] [ANTI-VÁCUO] Conversa retomada direto no Baileys: ${resolvedJid} (msg=${msg.whatsapp_id})`);
     } catch (e) {
         Logger.error('watchdog', `Falha ao re-enfileirar msg ${msg.whatsapp_id}`, { error: e.message }, msg.company_id);
     }
@@ -234,15 +231,13 @@ export const runRecoveryCheck = async (sessionFilter = null) => {
         const { data: recentMsgs, error } = await query;
         if (error) {
             Logger.error('watchdog', 'Erro ao consultar conversas recentes no Anti-Vácuo', { error: error.message });
-            return;
         }
-        if (!recentMsgs || recentMsgs.length === 0) return;
 
         // Agrupa por telefone canônico BR (unifica 8 e 9 dígitos): 1º item = última mensagem real
         const latestByChat = new Map();
         const userTurnCountByChat = new Map();
 
-        for (const msg of recentMsgs) {
+        for (const msg of (recentMsgs || [])) {
             const chatKey = canonicalChatKey(msg.company_id, msg.remote_jid);
             if (!latestByChat.has(chatKey)) {
                 latestByChat.set(chatKey, msg);
@@ -251,6 +246,39 @@ export const runRecoveryCheck = async (sessionFilter = null) => {
                 userTurnCountByChat.set(chatKey, (userTurnCountByChat.get(chatKey) || 0) + 1);
             }
         }
+
+        // 🎯 [CAMADA RAM — LEAD TRACKER] Complementa com leads rastreados em RAM cujo último turno foi do cliente
+        // Garante retomada mesmo se o espelho do Supabase atrasou ou oscilou!
+        const ramUnanswered = leadTracker.getUnansweredTrackedLeads({
+            companyId: sessionFilter?.companyId || null,
+            sessionId: sessionFilter?.sessionId || null,
+            minAgeMs: MIN_UNANSWERED_AGE_MS,
+            maxAgeMs: RECENT_CONVERSATION_WINDOW_MS
+        });
+        for (const { record, lastMessage } of ramUnanswered) {
+            const targetJid = record.jid || record.lid || (record.phone ? `${record.phone}@s.whatsapp.net` : null);
+            if (!targetJid) continue;
+            const chatKey = canonicalChatKey(record.company_id, targetJid);
+            if (!latestByChat.has(chatKey)) {
+                latestByChat.set(chatKey, {
+                    whatsapp_id: lastMessage.whatsapp_id || lastMessage.tracking_code,
+                    company_id: record.company_id,
+                    session_id: lastMessage.session_id || record.session_id,
+                    remote_jid: targetJid,
+                    from_me: false,
+                    content: lastMessage.content,
+                    message_type: lastMessage.message_type || 'text',
+                    transcription: null,
+                    created_at: lastMessage.timestamp,
+                    ai_processed: false,
+                    ai_error: null,
+                    tracking_code: lastMessage.tracking_code,
+                    leads: null
+                });
+            }
+        }
+
+        if (latestByChat.size === 0) return;
 
         // Busca unread_count sincronizado pelo Baileys em public.contacts para os chats candidatos
         const candidateJids = Array.from(latestByChat.values())
@@ -334,8 +362,20 @@ export const runRecoveryCheck = async (sessionFilter = null) => {
 
             const listeningMode = companyAICfg?.aiConfig?.listening_mode || 'open';
             if (listeningMode === 'whitelist_only') {
-                const authPass = await aiStateStore.getLeadAuthorization(msg.company_id, msg.remote_jid);
-                if (!authPass?.authorized) continue;
+                const authPass = await aiStateStore.getLeadAuthorization(msg.company_id, msg.remote_jid).catch(() => null);
+                let isAuthorized = Boolean(authPass?.authorized);
+                if (!isAuthorized) {
+                    const tracked = await leadTracker.resolveFast(msg.company_id, {
+                        jid: !msg.remote_jid.includes('@lid') ? msg.remote_jid : null,
+                        lid: msg.remote_jid.includes('@lid') ? msg.remote_jid : null,
+                        phone: !msg.remote_jid.includes('@lid') ? msg.remote_jid.split('@')[0].replace(/\D/g, '') : null,
+                        trackingCode: msg.tracking_code || null
+                    });
+                    if (tracked?.campaign_id || tracked?.agent_id) {
+                        isAuthorized = true;
+                    }
+                }
+                if (!isAuthorized) continue;
             }
 
             // 8. Trava idempotente anti-loop (máx 2 tentativas por mensagem)
@@ -374,10 +414,10 @@ export const triggerSessionRecovery = async (sessionId, companyId) => {
  * Inicializa o Recovery Watchdog periódico.
  */
 export const startRecoveryWatchdog = () => {
-    console.log(`🛡️  [WATCHDOG] Anti-Vácuo iniciado (1ª varredura em 35s, ciclo a cada 2 min, janela 3h).`);
+    console.log(`[INFO] [WATCHDOG] Anti-Vácuo iniciado (1ª varredura em 35s, ciclo a cada 2 min, janela 12h + LeadTracker RAM).`);
 
     setTimeout(() => {
         runRecoveryCheck();
-        setInterval(() => runRecoveryCheck(), WATCHDOG_INTERVAL_MS);
-    }, FIRST_RUN_DELAY_MS);
+        setInterval(() => runRecoveryCheck(), WATCHDOG_INTERVAL_MS).unref();
+    }, FIRST_RUN_DELAY_MS).unref();
 };

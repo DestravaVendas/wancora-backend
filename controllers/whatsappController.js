@@ -287,31 +287,41 @@ export const sendReaction = async (sessionId, companyId, remoteJid, msgId, react
 
         return { success: true };
     } catch (error) {
-        console.error(`[Controller] Erro ao reagir:`, error);
+        const msg = error?.message || String(error);
+        if (msg.includes('Mensagem alvo não encontrada')) {
+            console.warn(`[WARN] [Controller] Reação ignorada: ${msg}`);
+        } else {
+            console.error(`[ERROR] [Controller] Erro ao reagir:`, msg);
+        }
         throw error;
     }
 };
 
 export const deleteMessage = async (sessionId, companyId, remoteJid, msgId, everyone = false) => {
     try {
-        await supabase.from('messages').update({ is_deleted: true, content: '⊘ Mensagem apagada' }).eq('id', msgId).eq('company_id', companyId);
         if (everyone) {
             const session = sessions.get(sessionId);
             if (session?.sock) {
                 const { data: targetMsg } = await supabase
-            .from('messages')
-            .select('whatsapp_id, from_me')
-            .eq('id', msgId)
-            .eq('company_id', companyId)
-            .single();
+                    .from('messages')
+                    .select('whatsapp_id, from_me')
+                    .eq('id', msgId)
+                    .eq('company_id', companyId)
+                    .single();
                 if (targetMsg) {
-                    const key = { remoteJid: normalizeJid(remoteJid), id: targetMsg.whatsapp_id, fromMe: targetMsg.from_me };
+                    const cleanRemote = normalizeJid(remoteJid);
+                    const key = {
+                        remoteJid: cleanRemote,
+                        id: targetMsg.whatsapp_id,
+                        fromMe: Boolean(targetMsg.from_me)
+                    };
                     await executeLocked(sessionId, async () => {
-                        await session.sock.sendMessage(normalizeJid(remoteJid), { delete: key });
+                        await session.sock.sendMessage(cleanRemote, { delete: key });
                     });
                 }
             }
         }
+        await supabase.from('messages').update({ is_deleted: true, content: '⊘ Mensagem apagada' }).eq('id', msgId).eq('company_id', companyId);
         return { success: true };
     } catch (error) {
         console.error(`[Controller] Erro ao deletar:`, error);
@@ -321,40 +331,121 @@ export const deleteMessage = async (sessionId, companyId, remoteJid, msgId, ever
 
 export const markChatAsRead = async (sessionId, companyId, remoteJid) => {
     try {
-        const session = sessions.get(sessionId);
-        if (!session?.sock) return; 
         const jid = normalizeJid(remoteJid);
-        
-        // Tenta se inscrever na presença para garantir status online
-        await session.sock.presenceSubscribe(jid);
-        
-        // Marca como lido as não lidas
+        const session = sessions.get(sessionId);
+
+        // Sempre busca mensagens não lidas (incluindo status IS NULL!)
         const { data: unreadMsgs } = await supabase.from('messages')
             .select('whatsapp_id, from_me')
             .eq('company_id', companyId)
             .eq('remote_jid', jid)
             .eq('from_me', false)
-            .neq('status', 'read')
-            .limit(20); 
-            
+            .or('status.is.null,status.neq.read')
+            .order('created_at', { ascending: false })
+            .limit(50);
+
         if (unreadMsgs && unreadMsgs.length > 0) {
-            const keys = unreadMsgs.map(m => ({ remoteJid: jid, id: m.whatsapp_id, fromMe: false }));
-            await session.sock.readMessages(keys);
-            
-            // Atualiza banco
+            if (session?.sock) {
+                const keys = unreadMsgs
+                    .filter(m => m.whatsapp_id)
+                    .map(m => ({
+                        remoteJid: jid,
+                        id: m.whatsapp_id,
+                        fromMe: false
+                    }));
+                if (keys.length > 0) {
+                    await executeLocked(sessionId, async () => {
+                        await session.sock.presenceSubscribe(jid).catch(() => {});
+                        await session.sock.readMessages(keys);
+                    });
+                }
+            }
+
             await supabase.from('messages')
                 .update({ status: 'read', read_at: new Date() })
                 .eq('company_id', companyId)
                 .eq('remote_jid', jid)
-                .in('whatsapp_id', unreadMsgs.map(m => m.whatsapp_id));
-            
-            await supabase.from('contacts')
-                .update({ unread_count: 0 })
-                .eq('company_id', companyId)
-                .eq('jid', jid);
+                .in('whatsapp_id', unreadMsgs.map(m => m.whatsapp_id).filter(Boolean));
         }
+
+        // Sempre zera unread_count mesmo se unreadMsgs estiver vazio (destrava badge fantasma)
+        await supabase.from('contacts')
+            .update({ unread_count: 0 })
+            .eq('company_id', companyId)
+            .eq('jid', jid);
+
         return { success: true };
     } catch (error) { return { success: false, error: error.message }; }
+};
+
+/**
+ * Limpeza seletiva real ao desconectar/excluir uma instância WhatsApp.
+ * Só apaga o que o usuário marcou explicitamente; por padrão preserva 100% dos dados.
+ */
+export const purgeSessionData = async (sessionId, companyId, options = {}) => {
+    const clearAll = Boolean(options?.clearAll);
+    const clearMessages = clearAll || Boolean(options?.clearMessages);
+    const clearContacts = clearAll || Boolean(options?.clearContacts);
+    const clearLeads = clearAll || Boolean(options?.clearLeads);
+    const clearCampaigns = clearAll || Boolean(options?.clearCampaigns);
+    const clearAiMemory = clearAll || Boolean(options?.clearAiMemory);
+
+    const summary = {
+        messages: false,
+        contacts: false,
+        leads: false,
+        campaigns: false,
+        aiMemory: false,
+        authState: true,
+    };
+
+    // Sempre limpa credenciais de autenticação da sessão no logout completo
+    await supabase.from('baileys_auth_state').delete().eq('session_id', sessionId);
+
+    if (clearMessages) {
+        if (clearAll) {
+            await supabase.from('messages').delete().eq('company_id', companyId);
+        } else {
+            await supabase.from('messages').delete().eq('company_id', companyId).eq('session_id', sessionId);
+        }
+        const { data: inst } = await supabase
+            .from('instances')
+            .select('id')
+            .eq('session_id', sessionId)
+            .eq('company_id', companyId)
+            .maybeSingle();
+        if (inst?.id) {
+            await supabase.from('webhook_logs').delete().eq('instance_id', inst.id);
+        }
+        summary.messages = true;
+    }
+
+    if (clearContacts) {
+        await supabase.from('contacts').delete().eq('company_id', companyId);
+        await supabase.from('identity_map').delete().eq('company_id', companyId);
+        summary.contacts = true;
+    }
+
+    if (clearLeads) {
+        await supabase.from('lead_activities').delete().eq('company_id', companyId);
+        await supabase.from('lead_checklists').delete().eq('company_id', companyId);
+        await supabase.from('leads').delete().eq('company_id', companyId);
+        summary.leads = true;
+    }
+
+    if (clearCampaigns) {
+        await supabase.from('campaign_cadence_enrollments').delete().eq('company_id', companyId);
+        await supabase.from('campaign_flow_runs').delete().eq('company_id', companyId);
+        await supabase.from('campaign_leads').delete().eq('company_id', companyId);
+        summary.campaigns = true;
+    }
+
+    if (clearAiMemory) {
+        await supabase.from('ai_lead_memories').delete().eq('company_id', companyId);
+        summary.aiMemory = true;
+    }
+
+    return summary;
 };
 
 export const getSessionId = async (companyId) => {

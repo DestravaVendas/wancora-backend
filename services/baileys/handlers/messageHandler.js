@@ -10,6 +10,7 @@ import { handleOrchestratorWhatsAppCommand } from '../../flow/orchestratorServic
 import getRedisClient from '../../redisClient.js';
 import { identityResolver } from '../pipelines/identityPipeline.js';
 import { mediaPipeline } from '../pipelines/mediaPipeline.js';
+import { leadTracker } from '../../tracking/leadTracker.js';
 
 
 const supabase = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_KEY, {
@@ -152,16 +153,53 @@ export const handleMessage = async (msg, sock, companyId, sessionId, isRealtime 
         };
 
         // =================================================================
-        // 🚀 PISTA 1 (HOT PATH DA IA — ZERO BLOQUEIO DE SUPABASE)
+        // 🎯 RASTREAMENTO O(1) EM RAM (LEAD TRACKER + TRACKING CODE)
+        // Para mensagens recebidas (cliente), registra imediatamente com tracking_code.
+        // Para fromMe, só registra como human_phone após confirmar que não é eco da IA/Campanha.
+        // =================================================================
+        let trackingCode = null;
+        if (isRealtime && !isGroup && !fromMe) {
+            const tracked = leadTracker.recordMessage(companyId, {
+                remote_jid: jid,
+                jid: !jid.includes('@lid') ? jid : null,
+                lid: jid.includes('@lid') ? jid : null,
+                phone: !jid.includes('@lid') ? jid.split('@')[0].replace(/\D/g, '') : null,
+                push_name: pushName || null,
+                session_id: sessionId,
+                whatsapp_id: msgId,
+                direction: 'in',
+                origin: 'client',
+                content: normalizedContent,
+                message_type: normalizedType,
+                timestamp: baseMessageData.created_at
+            });
+            trackingCode = tracked?.trackingCode || null;
+        }
+
+        // =================================================================
+        // 🚀 PISTA 1 (HOT PATH DA IA — EXECUÇÃO DIRETA AO VIVO NO BAILEYS)
         // =================================================================
         let pauseLeadInDb = false;
 
         if (isRealtime && !isGroup) {
             if (fromMe) {
-                // Verifica no Redis se esta mensagem foi enviada pela IA/Automações (Anti-Eco)
+                // Verifica no RAM/Redis se esta mensagem foi enviada pela IA/Automações (Anti-Eco)
                 const sentByAi = await aiStateStore.isAiSent(sessionId, msgId);
                 if (!sentByAi) {
-                    // Intervenção humana real pelo celular! Pausa a IA imediatamente no Redis
+                    leadTracker.recordMessage(companyId, {
+                        remote_jid: jid,
+                        jid: !jid.includes('@lid') ? jid : null,
+                        lid: jid.includes('@lid') ? jid : null,
+                        phone: !jid.includes('@lid') ? jid.split('@')[0].replace(/\D/g, '') : null,
+                        session_id: sessionId,
+                        whatsapp_id: msgId,
+                        direction: 'out',
+                        origin: 'human_phone',
+                        content: normalizedContent,
+                        message_type: normalizedType,
+                        timestamp: baseMessageData.created_at
+                    });
+                    // Intervenção humana real pelo celular! Pausa a IA imediatamente
                     await aiStateStore.pauseAI(companyId, jid, 'human_phone');
                     await aiStateStore.appendSessionTurn(
                         companyId,
@@ -170,7 +208,7 @@ export const handleMessage = async (msg, sock, companyId, sessionId, isRealtime 
                         `[Atendente Humano]: ${normalizedContent || `[${normalizedType}]`}`
                     );
                     pauseLeadInDb = true;
-                    console.log(`✋ [PISTA 1] Humano respondeu pelo celular para ${jid}. IA pausada no Redis.`);
+                    console.log(`[INFO] [PISTA 1] Humano respondeu pelo celular para ${jid}. IA pausada.`);
                 }
             } else {
                 // 🧠 [IA ORQUESTRADORA — WHITELIST DE GESTORES] Comandos gerenciais pelo WhatsApp do responsável
@@ -219,10 +257,23 @@ export const handleMessage = async (msg, sock, companyId, sessionId, isRealtime 
                             const listeningMode = companyAICfg?.aiConfig?.listening_mode || 'open';
 
                             if (!ignored && !pauseState.paused && listeningMode === 'whitelist_only') {
-                                const authPass = await aiStateStore.getLeadAuthorization(companyId, jid);
-                                if (!authPass?.authorized) {
+                                const authPass = await aiStateStore.getLeadAuthorization(companyId, jid).catch(() => null);
+                                let isAuthorized = Boolean(authPass?.authorized);
+                                if (!isAuthorized) {
+                                    // Fallback O(1) LeadTracker: garante liberação mesmo com Redis offline ou @lid
+                                    const tracked = await leadTracker.resolveFast(companyId, {
+                                        jid: !jid.includes('@lid') ? jid : null,
+                                        lid: jid.includes('@lid') ? jid : null,
+                                        phone: !jid.includes('@lid') ? jid.split('@')[0].replace(/\D/g, '') : null,
+                                        trackingCode
+                                    });
+                                    if (tracked?.campaign_id || tracked?.agent_id) {
+                                        isAuthorized = true;
+                                    }
+                                }
+                                if (!isAuthorized) {
                                     blockedByWhitelist = true;
-                                    console.log(`🔒 [PISTA 1 - WHITELIST] Contato ${jid} sem passe ativo. IA silenciosa.`);
+                                    console.log(`[INFO] [PISTA 1 - WHITELIST] Contato ${jid} sem passe ativo. IA silenciosa.`);
                                 }
                             }
 
@@ -234,10 +285,11 @@ export const handleMessage = async (msg, sock, companyId, sessionId, isRealtime 
                                     mediaPipeline.transcribeAudioDirectToRedis(msgId, unwrapped, companyId, sock).catch(() => {});
                                 }
 
-                                // Dispara imediatamente para o Debounce/Observador no Redis
+                                // Dispara imediatamente direto no runtime ao vivo do Baileys (com tracking_code)
                                 enqueueAIAfterDebounce({
                                     ...baseMessageData,
-                                    push_name: pushName || null
+                                    push_name: pushName || null,
+                                    tracking_code: trackingCode
                                 });
                             }
                         }
@@ -312,12 +364,21 @@ export const handleMessageUpdate = async (updates, companyId) => {
             }
         }
 
-        // 2. Atualização de Votos de Enquete (pollUpdates)
-        if (update.pollUpdates) {
-            for (const pollUpdate of update.pollUpdates) {
-                const pollMsgId = pollUpdate.pollCreationMessageKey.id;
+        // 2. Atualização de Votos de Enquete (pollUpdates — Baileys v7 entrega em update.update.pollUpdates)
+        const pollUpdatesList = update?.update?.pollUpdates || update?.pollUpdates;
+        if (Array.isArray(pollUpdatesList) && pollUpdatesList.length > 0) {
+            for (const pollUpdate of pollUpdatesList) {
+                const pollMsgId = pollUpdate?.pollCreationMessageKey?.id || update?.key?.id;
+                if (!pollMsgId) continue;
                 const vote = pollUpdate.vote;
-                const voterJid = normalizeJid(pollUpdate.pollUpdateMessageKey.participant || pollUpdate.pollUpdateMessageKey.remoteJid);
+                const rawVoter = pollUpdate?.pollUpdateMessageKey?.participant || pollUpdate?.pollUpdateMessageKey?.remoteJid || update?.key?.participant || update?.key?.remoteJid;
+                let voterJid = normalizeJid(rawVoter);
+                if (voterJid && voterJid.includes('@lid')) {
+                    try {
+                        const resolved = await identityResolver.resolveIdentity(voterJid, companyId);
+                        if (resolved && !resolved.includes('@lid')) voterJid = resolved;
+                    } catch {}
+                }
                 
                 const { data: originalMsg } = await supabase.from('messages')
                     .select('poll_votes, content')
@@ -334,14 +395,14 @@ export const handleMessageUpdate = async (updates, companyId) => {
                         const pollCreationMessage = {
                             pollCreationMessage: {
                                 name: pollCreation.name,
-                                options: pollCreation.options.map(o => ({ optionName: o })),
+                                options: (pollCreation.options || []).map(o => ({ optionName: typeof o === 'string' ? o : (o.optionName || String(o)) })),
                                 selectableOptionsCount: pollCreation.selectableOptionsCount
                             }
                         };
 
                         const aggregatedVotes = getAggregateVotesInPollMessage({
                             message: pollCreationMessage,
-                            pollUpdates: update.pollUpdates,
+                            pollUpdates: pollUpdatesList,
                         });
 
                         // Converte agregação do Baileys para o schema padronizado do Frontend (PollBubble.tsx):
@@ -354,8 +415,14 @@ export const handleMessageUpdate = async (updates, companyId) => {
                         const updatedByVoter = new Map();
                         for (const agg of aggregatedVotes || []) {
                             for (const voter of agg.voters || []) {
-                                const normVoter = normalizeJid(voter);
+                                let normVoter = normalizeJid(voter);
                                 if (!normVoter) continue;
+                                if (normVoter.includes('@lid')) {
+                                    try {
+                                        const resolved = await identityResolver.resolveIdentity(normVoter, companyId);
+                                        if (resolved && !resolved.includes('@lid')) normVoter = resolved;
+                                    } catch {}
+                                }
                                 const list = updatedByVoter.get(normVoter) || [];
                                 if (!list.includes(agg.name)) list.push(agg.name);
                                 updatedByVoter.set(normVoter, list);
@@ -383,39 +450,65 @@ export const handleMessageUpdate = async (updates, companyId) => {
     }
 };
 
+const RECEIPT_STATUS_RANK = { sending: 0, sent: 1, delivered: 2, read: 3, played: 4 };
+
 export const handleReceiptUpdate = async (events, companyId) => {
     for (const event of events) {
-        const { key, receipt } = event || {};
-        if (!key?.id || !receipt) continue;
-        
-        let statusStr = null;
-        if (receipt.playedTimestamp) statusStr = 'played';
-        else if (receipt.readTimestamp) statusStr = 'read';
-        else if (receipt.receiptTimestamp) statusStr = 'delivered';
-        else if (event.type === 'read' || event.type === 'read-self') statusStr = 'read';
-        else if (event.type === 'delivery') statusStr = 'delivered';
-        else continue;
+        try {
+            const { key, receipt } = event || {};
+            if (!key?.id || !receipt) continue;
+            
+            let statusStr = null;
+            if (receipt.playedTimestamp) statusStr = 'played';
+            else if (receipt.readTimestamp) statusStr = 'read';
+            else if (receipt.receiptTimestamp) statusStr = 'delivered';
+            else if (event.type === 'read' || event.type === 'read-self') statusStr = 'read';
+            else if (event.type === 'delivery') statusStr = 'delivered';
+            else continue;
 
-        const updateData = { status: statusStr };
-        if (statusStr === 'read' || statusStr === 'played') updateData.read_at = new Date();
-        else if (statusStr === 'delivered') updateData.delivered_at = new Date();
+            // Progressão monotônica: nunca regride read -> delivered
+            const { data: current } = await supabase.from('messages')
+                .select('status')
+                .eq('whatsapp_id', key.id)
+                .eq('company_id', companyId)
+                .maybeSingle();
 
-        await supabase.from('messages')
-            .update(updateData)
-            .eq('whatsapp_id', key.id)
-            .eq('company_id', companyId);
+            const currentRank = RECEIPT_STATUS_RANK[current?.status] ?? -1;
+            const nextRank = RECEIPT_STATUS_RANK[statusStr] ?? 0;
+            if (nextRank <= currentRank) continue;
+
+            const updateData = { status: statusStr };
+            if (statusStr === 'read' || statusStr === 'played') updateData.read_at = new Date();
+            else if (statusStr === 'delivered') updateData.delivered_at = new Date();
+
+            await supabase.from('messages')
+                .update(updateData)
+                .eq('whatsapp_id', key.id)
+                .eq('company_id', companyId);
+        } catch (e) {
+            console.error("Erro handleReceiptUpdate:", e?.message || e);
+        }
     }
 };
 
 export const handleReaction = async (reactions, sock, companyId) => {
     for (const reaction of reactions) {
-        const { key, reaction: r } = reaction;
-        const msgId = key.id;
-        const participant = key.participant || key.remoteJid;
-        const actor = normalizeJid(participant);
-        const emoji = r.text; 
+        const { key, reaction: r } = reaction || {};
+        const msgId = key?.id;
+        // Autor real da reação vem em r.key (não na key da mensagem alvo!)
+        const rawActor = r?.key?.fromMe
+            ? sock?.user?.id
+            : (r?.key?.participant || r?.key?.remoteJid || key?.participant || key?.remoteJid);
+        let actor = normalizeJid(rawActor);
+        if (actor && actor.includes('@lid')) {
+            try {
+                const resolved = await identityResolver.resolveIdentity(actor, companyId);
+                if (resolved && !resolved.includes('@lid')) actor = resolved;
+            } catch {}
+        }
+        const emoji = r?.text; 
 
-        if (!msgId || !companyId) continue;
+        if (!msgId || !companyId || !actor) continue;
 
         try {
             const { data: msg } = await supabase.from('messages')

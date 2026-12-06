@@ -149,12 +149,17 @@ export const sendFile = async (companyId, remoteJid, googleId) => {
 /**
  * Ferramenta: Agendar Reunião
  */
-export const scheduleMeeting = async (companyId, leadId, title, dateISO, description, userId) => {
+export const scheduleMeeting = async (companyId, leadId, title, dateISO, description, userId, timezoneOffset = '-03:00') => {
     try {
-        const safeDate = new Date(dateISO);
-        if (!dateISO || isNaN(safeDate.getTime())) {
+        // Se dateISO vier sem Z e sem offset ([+-]HH:MM), aplica offset BRT padrão (-03:00) para evitar deslocamento de 3h em servidores UTC
+        let normalizedIso = typeof dateISO === 'string' ? dateISO.trim() : '';
+        if (normalizedIso && !/(?:Z|[+-]\d{2}:\d{2})$/i.test(normalizedIso)) {
+            normalizedIso = `${normalizedIso}${timezoneOffset}`;
+        }
+        const safeDate = new Date(normalizedIso);
+        if (!normalizedIso || isNaN(safeDate.getTime())) {
             console.error("[TOOL] scheduleMeeting recebeu data inválida:", dateISO);
-            return { success: false, error: "A data informada no agendamento é inválida. Por favor, forneça o parâmetro 'dateISO' com uma data e hora válidas (ex: YYYY-MM-DDTHH:mm:ss)." };
+            return { success: false, error: "A data informada no agendamento é inválida. Por favor, forneça o parâmetro 'dateISO' com uma data e hora válidas (ex: YYYY-MM-DDTHH:mm:ss-03:00)." };
         }
 
         const endTime = new Date(safeDate.getTime() + 30 * 60000);

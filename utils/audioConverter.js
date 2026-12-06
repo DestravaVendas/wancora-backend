@@ -25,12 +25,13 @@ export const convertAudioToOpus = async (url) => {
     const outputPath = path.join(os.tmpdir(), `output_${tempId}.ogg`);
 
     try {
-        // 1. Download (com proteção anti-SSRF, timeout e limite de tamanho)
+        // 1. Download (com proteção anti-SSRF, sem redirects, timeout e limite de tamanho)
         const response = await axios({
             method: 'GET',
             url: url,
             responseType: 'arraybuffer',
             timeout: 20000,
+            maxRedirects: 0,
             maxContentLength: MAX_AUDIO_BYTES,
             maxBodyLength: MAX_AUDIO_BYTES
         });

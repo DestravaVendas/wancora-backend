@@ -229,33 +229,146 @@ registerNodeExecutor('multi_links', async ({ node, run, sessionId }) => {
 });
 
 // =============================================================================
-// 4. NÓ: AGENDAMENTO (schedule_meeting)
+// 4. NÓ: AGENDAMENTO DIRETO COM DISPONIBILIDADE REAL (schedule_meeting)
 // =============================================================================
+async function findNextAvailableSlots(companyId, rule, maxSlots = 4) {
+    const durationMin = Math.max(15, Number(rule?.slot_duration || 30));
+    const startHour = rule?.start_hour || '09:00';
+    const endHour = rule?.end_hour || '18:00';
+    const rawDays = Array.isArray(rule?.days_of_week) && rule.days_of_week.length > 0
+        ? rule.days_of_week
+        : (Array.isArray(rule?.work_days) && rule.work_days.length > 0 ? rule.work_days : [1, 2, 3, 4, 5]);
+    const workDays = rawDays.map(Number);
+
+    const [sH, sM] = startHour.split(':').map(Number);
+    const [eH, eM] = endHour.split(':').map(Number);
+    const startTotal = (sH || 9) * 60 + (sM || 0);
+    const endTotal = (eH || 18) * 60 + (eM || 0);
+
+    const now = new Date();
+    const horizon = new Date(now.getTime() + 7 * 24 * 60 * 60 * 1000);
+
+    const { data: existingAppts } = await supabase
+        .from('appointments')
+        .select('start_time, end_time')
+        .eq('company_id', companyId)
+        .neq('status', 'cancelled')
+        .gte('start_time', now.toISOString())
+        .lte('start_time', horizon.toISOString());
+
+    const busyRanges = (existingAppts || []).map(a => ({
+        start: new Date(a.start_time).getTime(),
+        end: new Date(a.end_time).getTime()
+    }));
+
+    const slots = [];
+    for (let dayOffset = 0; dayOffset < 7 && slots.length < maxSlots; dayOffset++) {
+        const ref = new Date(now.getTime() + dayOffset * 24 * 60 * 60 * 1000);
+        const brtDateStr = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Sao_Paulo' }).format(ref);
+        const dayStartBrt = new Date(`${brtDateStr}T00:00:00-03:00`);
+        const dow = dayStartBrt.getDay();
+        if (!workDays.includes(dow)) continue;
+
+        for (let mins = startTotal; mins + durationMin <= endTotal && slots.length < maxSlots; mins += durationMin) {
+            const hh = String(Math.floor(mins / 60)).padStart(2, '0');
+            const mm = String(mins % 60).padStart(2, '0');
+            const slotStart = new Date(`${brtDateStr}T${hh}:${mm}:00-03:00`);
+            const slotEnd = new Date(slotStart.getTime() + durationMin * 60 * 1000);
+
+            if (slotStart.getTime() <= now.getTime() + 30 * 60 * 1000) continue; // mínimo 30 min de antecedência
+            const overlaps = busyRanges.some(b => slotStart.getTime() < b.end && slotEnd.getTime() > b.start);
+            if (!overlaps) {
+                slots.push({
+                    startIso: slotStart.toISOString(),
+                    endIso: slotEnd.toISOString(),
+                    label: `${slotStart.toLocaleDateString('pt-BR', { timeZone: 'America/Sao_Paulo', weekday: 'short', day: '2-digit', month: '2-digit' })} às ${hh}:${mm}`
+                });
+            }
+        }
+    }
+    return slots;
+}
+
 registerNodeExecutor('schedule_meeting', async ({ node, run, sessionId }) => {
     if (!sessionId) throw new Error('Sessão WhatsApp indisponível.');
 
-    let slug = node.data?.availability_rule_slug;
-    if (!slug) {
-        const { data: rule } = await supabase
+    let rule = null;
+    if (node.data?.availability_rule_slug) {
+        const { data } = await supabase
             .from('availability_rules')
-            .select('slug')
+            .select('*')
+            .eq('company_id', run.company_id)
+            .eq('slug', node.data.availability_rule_slug)
+            .maybeSingle();
+        rule = data;
+    }
+    if (!rule) {
+        const { data } = await supabase
+            .from('availability_rules')
+            .select('*')
             .eq('company_id', run.company_id)
             .eq('is_active', true)
             .limit(1)
             .maybeSingle();
-        slug = rule?.slug;
+        rule = data;
     }
 
     const baseUrl = (process.env.FRONTEND_URL || 'https://wancora-crm.netlify.app').replace(/\/$/, '');
-    const bookingUrl = slug ? `${baseUrl}/agendar/${slug}` : null;
+    const bookingUrl = rule?.slug ? `${baseUrl}/agendar/${rule.slug}` : null;
+    const mode = node.data?.meeting_mode || 'direct_book';
 
-    if (node.data?.meeting_mode === 'ai_book') {
-        const todayIso = new Date().toISOString();
-        const avail = await checkAvailability(run.company_id, todayIso).catch(() => null);
-        const msg = bookingUrl
-            ? `📅 Vamos agendar nosso horário! Você pode escolher o melhor dia e horário direto na nossa agenda:\n${bookingUrl}`
-            : `📅 Qual melhor dia e horário para nossa reunião? (${avail?.message || 'Temos horários livres esta semana.'})`;
+    // MODO DIRETO (consulta disponibilidades reais do sistema de agenda)
+    if (mode === 'direct_book' || mode === 'ai_book') {
+        const slots = await findNextAvailableSlots(run.company_id, rule, 4);
+        if (slots.length === 0) {
+            const fallbackMsg = bookingUrl
+                ? `📅 Nossa agenda dos próximos dias está cheia no momento, mas você pode acompanhar novos horários aqui:\n${bookingUrl}`
+                : '📅 Nossa agenda dos próximos dias está lotada no momento. Em breve entraremos em contato com novos horários!';
+            await whatsappGateway.sendText({
+                sessionId,
+                companyId: run.company_id,
+                to: run.contact_jid,
+                text: fallbackMsg,
+                origin: 'campaign'
+            });
+            return { nextBranch: 'not_booked', summary: { reason: 'no_slots', booking_url: bookingUrl } };
+        }
 
+        // Se auto_confirm_slot estiver ativo, cria o agendamento diretamente no próximo horário livre real
+        if (node.data?.auto_confirm_slot === true) {
+            const chosen = slots[0];
+            const { data: appt, error: apptErr } = await supabase
+                .from('appointments')
+                .insert({
+                    company_id: run.company_id,
+                    user_id: rule?.user_id || null,
+                    lead_id: run.lead_id || null,
+                    title: node.data?.meeting_title || `Reunião — ${run.lead_name || 'Cliente'}`,
+                    description: 'Agendamento direto automático via Fluxo Wancora.',
+                    start_time: chosen.startIso,
+                    end_time: chosen.endIso,
+                    status: 'confirmed',
+                    is_task: false,
+                    origin: 'flow_direct'
+                })
+                .select('id')
+                .single();
+
+            if (!apptErr && appt) {
+                await whatsappGateway.sendText({
+                    sessionId,
+                    companyId: run.company_id,
+                    to: run.contact_jid,
+                    text: `✅ Reunião confirmada para *${chosen.label}*!\nSe precisar ajustar o horário, basta me avisar por aqui.`,
+                    origin: 'campaign'
+                });
+                return { nextBranch: 'booked', summary: { appointment_id: appt.id, slot: chosen.label } };
+            }
+        }
+
+        // Oferece os horários reais disponíveis encontrados na agenda
+        const slotsList = slots.map((s, i) => `${i + 1}. ${s.label}`).join('\n');
+        const msg = `📅 Encontrei os seguintes horários livres na nossa agenda:\n\n${slotsList}\n\nQual dessas opções fica melhor para você?${bookingUrl ? `\n\nSe preferir ver outros dias: ${bookingUrl}` : ''}`;
         await whatsappGateway.sendText({
             sessionId,
             companyId: run.company_id,
@@ -263,7 +376,11 @@ registerNodeExecutor('schedule_meeting', async ({ node, run, sessionId }) => {
             text: msg,
             origin: 'campaign'
         });
-    } else if (bookingUrl) {
+        return { nextBranch: 'link_sent', summary: { offered_slots: slots.map(s => s.label), booking_url: bookingUrl } };
+    }
+
+    // MODO LINK ONLINE
+    if (bookingUrl) {
         await whatsappGateway.send({
             sessionId,
             companyId: run.company_id,
@@ -275,9 +392,10 @@ registerNodeExecutor('schedule_meeting', async ({ node, run, sessionId }) => {
             fallbackMode: 'text',
             origin: 'campaign'
         });
+        return { nextBranch: 'link_sent', summary: { booking_url: bookingUrl } };
     }
 
-    return { nextBranch: bookingUrl ? 'booked' : 'not_booked', summary: { booking_url: bookingUrl } };
+    return { nextBranch: 'not_booked', summary: { reason: 'no_rule_configured' } };
 });
 
 // =============================================================================

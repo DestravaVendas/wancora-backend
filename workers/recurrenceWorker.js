@@ -49,8 +49,21 @@ const runRecurrenceCheck = async () => {
                 continue;
             }
 
-            // Calcula próximo ciclo já antes de enfileirar (evita duplo disparo em caso de crash)
+            // Claim atômico no banco ANTES de enfileirar (elimina 100% duplo disparo concorrente)
             const nextRun = computeNextRunAt(recCfg, now);
+            const { data: claimed } = await supabase
+                .from('campaigns')
+                .update({
+                    last_run_at: now.toISOString(),
+                    next_run_at: nextRun ? nextRun.toISOString() : null,
+                    updated_at: now.toISOString()
+                })
+                .eq('id', camp.id)
+                .lte('next_run_at', now.toISOString())
+                .select('id')
+                .maybeSingle();
+
+            if (!claimed) continue;
 
             // Busca destinatários originais da campanha (CRM + contatos importados de planilha/lista)
             const { data: campLeads } = await supabase
@@ -72,23 +85,16 @@ const runRecurrenceCheck = async () => {
                 })
                 .filter(r => r.phone.length >= 10 && !r.tags.includes('DESCARTADO_IA') && !r.tags.includes('OPT_OUT'));
 
-            if (eligible.length === 0) {
-                await supabase
-                    .from('campaigns')
-                    .update({
-                        last_run_at: now.toISOString(),
-                        next_run_at: nextRun ? nextRun.toISOString() : null,
-                        updated_at: now.toISOString()
-                    })
-                    .eq('id', camp.id);
-                continue;
-            }
+            if (eligible.length === 0) continue;
 
-            // Reseta campaign_leads elegíveis para pending e re-enfileira (mesmo contrato do disparo original)
-            await supabase
-                .from('campaign_leads')
-                .update({ status: 'pending', error_log: null, sent_at: null })
-                .in('id', eligible.map(r => r.rowId));
+            // Reseta campaign_leads elegíveis em chunks de 500 (evita estouro de URL PostgREST)
+            const eligibleRowIds = eligible.map(r => r.rowId);
+            for (let i = 0; i < eligibleRowIds.length; i += 500) {
+                await supabase
+                    .from('campaign_leads')
+                    .update({ status: 'pending', error_log: null, sent_at: null })
+                    .in('id', eligibleRowIds.slice(i, i + 500));
+            }
 
             const wc = camp.warmup_config || {};
             const abTest = wc.abTest || { enabled: false };

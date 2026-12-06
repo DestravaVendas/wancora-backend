@@ -12,6 +12,7 @@ import { Logger } from '../utils/logger.js';
 import { resolveSpintax } from '../utils/spintax.js';
 import { whatsappGateway } from '../services/gateway/whatsappGateway.js';
 import { aiStateStore } from '../services/ai/aiStateStore.js';
+import { leadTracker } from '../services/tracking/leadTracker.js';
 
 const supabase = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_KEY, {
     auth: { persistSession: false }
@@ -195,10 +196,10 @@ const runCadenceCheck = async () => {
                     .eq('id', enr.lead_id)
                     .maybeSingle();
                 const tags = Array.isArray(leadRow?.tags) ? leadRow.tags : [];
-                if (tags.includes('DESCARTADO_IA') || tags.includes('OPT_OUT')) {
+                if (tags.includes('DESCARTADO_IA') || tags.includes('OPT_OUT') || leadRow?.bot_status === 'off') {
                     await supabase
                         .from('campaign_cadence_enrollments')
-                        .update({ status: 'discarded', discard_reason: 'Lead marcado como DESCARTADO_IA / OPT_OUT', updated_at: new Date().toISOString() })
+                        .update({ status: 'discarded', discard_reason: 'Lead marcado como DESCARTADO_IA / OPT_OUT / bot_status off', updated_at: new Date().toISOString() })
                         .eq('id', enr.id);
                     continue;
                 }
@@ -207,15 +208,46 @@ const runCadenceCheck = async () => {
             // 3. Renderiza e envia o passo atual da cadência
             const tz = scheduleWindow?.timezone || 'America/Sao_Paulo';
             const finalText = renderCadenceText(currentStep.message, enr.lead_name, enr.variables, tz);
-            if (!finalText || !enr.session_id) continue;
+            let activeSessionId = enr.session_id;
+            if (!activeSessionId) {
+                const { getSessionId } = await import('../controllers/whatsappController.js');
+                activeSessionId = await getSessionId(enr.company_id);
+            }
+            if (!finalText || !activeSessionId) {
+                await supabase
+                    .from('campaign_cadence_enrollments')
+                    .update({
+                        status: 'cancelled',
+                        discard_reason: !finalText ? 'Mensagem do passo vazia' : 'Sem sessão WhatsApp ativa',
+                        next_send_at: null,
+                        updated_at: new Date().toISOString()
+                    })
+                    .eq('id', enr.id);
+                continue;
+            }
 
             try {
                 await whatsappGateway.sendText({
-                    sessionId: enr.session_id,
+                    sessionId: activeSessionId,
                     companyId: enr.company_id,
                     to: `${cleanPhone}@s.whatsapp.net`,
                     text: finalText,
                     origin: 'campaign'
+                });
+
+                // 🎯 [LEAD TRACKER O(1)] Atualiza contexto da cadência/campanha em RAM + Redis
+                leadTracker.upsertLeadContext(enr.company_id, {
+                    lead_id: enr.lead_id || null,
+                    lead_name: enr.lead_name || null,
+                    phone: cleanPhone,
+                    jid: `${cleanPhone}@s.whatsapp.net`,
+                    session_id: activeSessionId,
+                    campaign_id: enr.campaign_id,
+                    campaign_name: campaign.name || 'Cadência',
+                    cadence_id: enr.id,
+                    agent_id: campaign.followup_agent_id || null,
+                    source: 'campaign_cadence',
+                    offer_context: finalText
                 });
 
                 // Renova passe de IA para quando o lead responder a este toque da cadência

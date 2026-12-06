@@ -12,16 +12,15 @@ const supabase = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_KEY
 
 const leadLock = new Set(); 
 
-// 🛡️ LOCK DE LEADS (ANTI-DUPLICIDADE)
+// 🛡️ LOCK DE LEADS ATÔMICO (ANTI-DUPLICIDADE)
 const isLeadLocked = async (companyId, phone) => {
     const redis = getRedisClient();
     const lockKey = `lead_lock:${companyId}:${phone}`;
     
     if (redis && redis.status === 'ready') {
-        const exists = await redis.get(lockKey);
-        if (exists) return true;
-        await redis.set(lockKey, '1', 'EX', 5); // Lock de 5 segundos
-        return false;
+        // SET NX EX atômico — elimina janela de race condition entre GET e SET
+        const acquired = await redis.set(lockKey, '1', 'EX', 5, 'NX');
+        return acquired !== 'OK';
     } else {
         // Fallback em memória
         if (leadLock.has(lockKey)) return true;
@@ -34,9 +33,13 @@ const isLeadLocked = async (companyId, phone) => {
 const safeSupabaseCall = async (operation, retries = 3) => {
     for (let i = 0; i < retries; i++) {
         try {
-            return await operation();
+            const res = await operation();
+            if (res && typeof res === 'object' && res.error) {
+                throw res.error;
+            }
+            return res;
         } catch (error) {
-            const msg = error.message || '';
+            const msg = error?.message || '';
             if (msg.includes('fetch failed') || msg.includes('socket') || msg.includes('timeout')) {
                 if (i === retries - 1) throw error; 
                 await new Promise(res => setTimeout(res, 1000 * Math.pow(2, i)));
@@ -196,6 +199,7 @@ export const ensureLeadExists = async (jid, companyId, pushName, myJid) => {
     }
 
     let purePhone = cleanJid.split('@')[0].replace(/\D/g, '');
+    let contactLookupJid = cleanJid;
     
     // 🛡️ CORREÇÃO DE LID: Tenta resolver o LID no banco antes de prosseguir
     if (isLid) {
@@ -207,6 +211,7 @@ export const ensureLeadExists = async (jid, companyId, pushName, myJid) => {
                 .maybeSingle();
             
             if (idMap && idMap.phone_jid) {
+                contactLookupJid = normalizeJid(idMap.phone_jid);
                 purePhone = idMap.phone_jid.split('@')[0].replace(/\D/g, '');
             } else {
                 // Se for um LID e não conseguimos mapear para um número real, não criamos um lead
@@ -228,7 +233,7 @@ export const ensureLeadExists = async (jid, companyId, pushName, myJid) => {
     
     try {
         const { data: contact } = await safeSupabaseCall(() => 
-            supabase.from('contacts').select('is_ignored, name, push_name, verified_name').eq('jid', cleanJid).eq('company_id', companyId).maybeSingle()
+            supabase.from('contacts').select('is_ignored, name, push_name, verified_name').eq('jid', contactLookupJid).eq('company_id', companyId).maybeSingle()
         );
 
         if (contact?.is_ignored) return null; 
@@ -245,11 +250,19 @@ export const ensureLeadExists = async (jid, companyId, pushName, myJid) => {
         if ((!finalName || isGenericName(finalName, purePhone)) && pushName && !isGenericName(pushName, purePhone)) {
             finalName = pushName;
             // Persiste o novo nome descoberto no contato apenas se for realmente melhor
-            await supabase.from('contacts').update({ push_name: pushName, updated_at: new Date() }).eq('jid', cleanJid).eq('company_id', companyId);
+            await supabase.from('contacts').update({ push_name: pushName, updated_at: new Date() }).eq('jid', contactLookupJid).eq('company_id', companyId);
+        }
+
+        // Busca variantes com/sem 9º dígito BR para jamais duplicar lead no CRM
+        const phoneVariants = [purePhone];
+        if (purePhone.startsWith('55') && purePhone.length === 13 && purePhone[4] === '9') {
+            phoneVariants.push(purePhone.slice(0, 4) + purePhone.slice(5));
+        } else if (purePhone.startsWith('55') && purePhone.length === 12) {
+            phoneVariants.push(purePhone.slice(0, 4) + '9' + purePhone.slice(4));
         }
 
         const { data: existing } = await safeSupabaseCall(() => 
-            supabase.from('leads').select('id, name').eq('phone', purePhone).eq('company_id', companyId).limit(1).maybeSingle()
+            supabase.from('leads').select('id, name').in('phone', phoneVariants).eq('company_id', companyId).limit(1).maybeSingle()
         );
 
         if (existing) {
@@ -268,7 +281,54 @@ export const ensureLeadExists = async (jid, companyId, pushName, myJid) => {
             finalName = null;
         }
 
-        const { data: stage } = await supabase.from('pipeline_stages').select('id').eq('company_id', companyId).order('position', { ascending: true }).limit(1).maybeSingle();
+        // Respeita o funil de entrada padrão configurado pelo usuário (pipelines.is_default = true)
+        let defaultPipelineId = null;
+        const { data: defaultPipe } = await supabase
+            .from('pipelines')
+            .select('id')
+            .eq('company_id', companyId)
+            .eq('is_default', true)
+            .order('created_at', { ascending: true })
+            .limit(1)
+            .maybeSingle();
+
+        if (defaultPipe?.id) {
+            defaultPipelineId = defaultPipe.id;
+        } else {
+            const { data: firstPipe } = await supabase
+                .from('pipelines')
+                .select('id')
+                .eq('company_id', companyId)
+                .order('created_at', { ascending: true })
+                .limit(1)
+                .maybeSingle();
+            defaultPipelineId = firstPipe?.id || null;
+        }
+
+        let stageQuery = supabase
+            .from('pipeline_stages')
+            .select('id')
+            .eq('company_id', companyId)
+            .order('position', { ascending: true })
+            .limit(1);
+
+        if (defaultPipelineId) {
+            stageQuery = stageQuery.eq('pipeline_id', defaultPipelineId);
+        }
+
+        let { data: stage } = await stageQuery.maybeSingle();
+
+        // Fallback: se o funil padrão estiver vazio (sem etapas), pega a 1ª etapa disponível da empresa
+        if (!stage?.id && defaultPipelineId) {
+            const { data: fallbackStage } = await supabase
+                .from('pipeline_stages')
+                .select('id')
+                .eq('company_id', companyId)
+                .order('position', { ascending: true })
+                .limit(1)
+                .maybeSingle();
+            stage = fallbackStage;
+        }
 
         const { data: newLead } = await safeSupabaseCall(() => 
             supabase.from('leads').insert({
@@ -298,23 +358,25 @@ export const upsertMessage = async (msgData) => {
         Object.keys(finalData).forEach(key => finalData[key] === undefined && delete finalData[key]);
 
         await safeSupabaseCall(async () => {
-            await supabase.from('messages').upsert(finalData, { onConflict: 'remote_jid, whatsapp_id' });
+            const { error: msgErr } = await supabase.from('messages').upsert(finalData, { onConflict: 'remote_jid, whatsapp_id' });
+            if (msgErr) throw msgErr;
 
             // 🛡️ CORREÇÃO CRÍTICA: Salva/Atualiza o contato MESMO SE A MENSAGEM FOR ENVIADA POR VOCÊ (from_me: true)
-            // Isso garante que a conversa apareça e suba para o topo da lista de chats do Wancora!
-            let phone = null;
-            if (cleanRemoteJid.includes('@s.whatsapp.net')) {
-                phone = cleanRemoteJid.split('@')[0].replace(/\D/g, '');
-                if (phone.length > 14) phone = null; // Proteção extra contra LIDs na coluna phone
-            }
-
-            await supabase.from('contacts').upsert({
+            // Nunca envia phone: null destrutivo (omite quando ausente ou > 15 dígitos E.164)
+            const contactPayload = {
                 jid: cleanRemoteJid,
                 company_id: msgData.company_id,
-                phone: phone,
                 last_message_at: msgData.created_at || new Date()
-            }, { onConflict: 'company_id, jid' }); // ✅ Ordem correta do índice contacts_company_jid_idx
+            };
+            if (cleanRemoteJid.includes('@s.whatsapp.net')) {
+                const candidatePhone = cleanRemoteJid.split('@')[0].replace(/\D/g, '');
+                if (candidatePhone.length >= 8 && candidatePhone.length <= 15) {
+                    contactPayload.phone = candidatePhone;
+                }
+            }
 
+            const { error: contactErr } = await supabase.from('contacts').upsert(contactPayload, { onConflict: 'company_id, jid' });
+            if (contactErr) throw contactErr;
         });
     } catch (e) {
         console.error(`❌ [SYNC] Erro upsertMessage:`, e.message);

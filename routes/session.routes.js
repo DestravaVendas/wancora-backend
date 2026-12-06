@@ -2,7 +2,7 @@
 import express from "express";
 import { createClient } from "@supabase/supabase-js";
 // CHANGE: Importando do Controller validado para manter o padrão MVC
-import { startSession, deleteSession, requestPairingCode } from "../controllers/whatsappController.js";
+import { startSession, deleteSession, requestPairingCode, purgeSessionData } from "../controllers/whatsappController.js";
 import { requireAuth, requireSessionTenant } from "../middleware/auth.js";
 
 const router = express.Router();
@@ -10,12 +10,11 @@ const supabase = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_KEY
     auth: { persistSession: false }
 });
 
-// Middleware de Auth Geral e Isolamento de Sessão por Empresa
+// Middleware de Auth Geral (requireSessionTenant aplicado por rota para enxergar req.params.sessionId)
 router.use(requireAuth);
-router.use(requireSessionTenant);
 
 // Iniciar Conexão / Gerar QR Code
-router.post("/start", async (req, res) => {
+router.post("/start", requireSessionTenant, async (req, res) => {
   const { sessionId } = req.body;
   const companyId = req.user.companyId;
   
@@ -32,21 +31,26 @@ router.post("/start", async (req, res) => {
 });
 
 // Mobile Pairing Code Endpoint
-router.post("/pairing-code", requestPairingCode);
+router.post("/pairing-code", requireSessionTenant, requestPairingCode);
 
-// Logout / Desconectar
-router.post("/logout", async (req, res) => {
-  const { sessionId } = req.body;
+// Logout / Desconectar (com limpeza seletiva opcional)
+router.post("/logout", requireSessionTenant, async (req, res) => {
+  const { sessionId, cleanupOptions } = req.body;
   const companyId = req.user.companyId;
   try {
     await deleteSession(sessionId, companyId);
-    
+
+    let purged = null;
+    if (cleanupOptions && typeof cleanupOptions === 'object') {
+      purged = await purgeSessionData(sessionId, companyId, cleanupOptions);
+    }
+
     await supabase.from("instances")
-        .update({ status: 'disconnected', qrcode_url: null })
+        .update({ status: 'disconnected', qrcode_url: null, sync_status: null, sync_percent: 0 })
         .eq('session_id', sessionId)
         .eq('company_id', companyId);
 
-    res.json({ message: "Sessão desconectada com sucesso." });
+    res.json({ message: "Sessão desconectada com sucesso.", purged });
   } catch (error) {
     console.error("Erro no logout:", error);
     res.status(500).json({ error: error.message });
@@ -54,7 +58,7 @@ router.post("/logout", async (req, res) => {
 });
 
 // Status
-router.get("/status/:sessionId", async (req, res) => {
+router.get("/status/:sessionId", requireSessionTenant, async (req, res) => {
   const { sessionId } = req.params;
   const companyId = req.user.companyId;
 

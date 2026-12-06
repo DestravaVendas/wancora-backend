@@ -54,14 +54,20 @@ export const handleMediaUpload = async (rawMsg, companyId, sock = null) => {
         else if (messageType === 'stickerMessage') mimeType = 'image/webp';
 
         let uploadStream = mediaStream;
+        mediaStream.on('error', (err) => {
+            console.warn("[MEDIA] Erro no mediaStream:", err?.message || err);
+        });
 
         // --- OTIMIZAÇÃO COM SHARP ON-THE-FLY (Apenas Imagens) ---
         if (mimeType.startsWith('image/') && messageType !== 'stickerMessage' && !mimeType.includes('gif')) {
             try {
-                // Instancia o transformador Sharp sem bufferizar
+                // Instancia o transformador Sharp sem bufferizar e protege contra Unhandled 'error' event
                 const sharpTransformer = sharp()
                     .resize(1280, 1280, { fit: 'inside', withoutEnlargement: true })
                     .toFormat('jpeg', { quality: 80 });
+                sharpTransformer.on('error', (err) => {
+                    console.warn("[MEDIA] Erro no sharpTransformer:", err?.message || err);
+                });
                 
                 uploadStream = mediaStream.pipe(sharpTransformer);
                 mimeType = 'image/jpeg'; 

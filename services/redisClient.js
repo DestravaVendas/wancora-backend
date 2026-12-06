@@ -36,14 +36,21 @@ const getRedisClient = () => {
             tls: redisUrl.startsWith('rediss://') ? { rejectUnauthorized: false } : undefined
         });
 
+        let lastRedisErrorLog = 0;
         redisClient.on('error', (err) => {
-            // Evita crash do processo por erro não tratado no Redis
-            // ETIMEDOUT é comum em cold starts, apenas logamos
-            console.error('❌ [REDIS] Erro de conexão (Background):', err.message);
+            // Rate-limit de 30s para evitar flood no Render quando Redis oscilar/reiniciar
+            const now = Date.now();
+            if (now - lastRedisErrorLog > 30000) {
+                lastRedisErrorLog = now;
+                const msg = err?.message || String(err);
+                const level = (msg.includes('ECONNREFUSED') || msg.includes('ETIMEDOUT')) ? 'CRITICAL' : 'WARN';
+                console.error(`[${level}] [REDIS] Erro de conexão (Background): ${msg}`);
+            }
         });
 
         redisClient.on('connect', () => {
-            console.log('✅ [REDIS] Conexão estabelecida com sucesso!');
+            lastRedisErrorLog = 0;
+            console.log('[INFO] [REDIS] Conexão estabelecida com sucesso!');
         });
     }
     return redisClient;

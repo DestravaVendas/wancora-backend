@@ -1,7 +1,11 @@
 
 import { Logger } from '../utils/logger.js';
 
-const SENSITIVE_KEYS = new Set(['password', 'token', 'access_token', 'refresh_token', 'apiKey', 'api_key', 'secret', 'authorization']);
+const SENSITIVE_KEYS = new Set([
+    'password', 'token', 'access_token', 'refresh_token',
+    'apikey', 'api_key', 'gemini_api_key', 'secret',
+    'x-internal-secret', 'authorization', 'cookie', 'set-cookie', 'private_key'
+]);
 
 const sanitizeObject = (obj, depth = 0) => {
     if (!obj || typeof obj !== 'object' || depth > 4) return undefined;

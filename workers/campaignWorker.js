@@ -6,8 +6,10 @@ import { sendMessage } from '../services/baileys/sender.js';
 import { getSessionId } from '../controllers/whatsappController.js';
 import { updateCampaignStats } from '../services/crm/sync.js';
 import { aiStateStore } from '../services/ai/aiStateStore.js';
+import { leadTracker } from '../services/tracking/leadTracker.js';
 import { campaignQueue } from './campaignQueue.js';
 import { renderCampaignMessage } from '../controllers/campaignController.js';
+import { formatTinyInstruction } from '../utils/tinyFont.js';
 import { delay } from 'baileys';
 
 // Conexão Redis para o Worker (suporte rediss:// TLS)
@@ -17,6 +19,16 @@ if (redisUrl && redisUrl.startsWith('rediss://')) {
     redisOpts.tls = { rejectUnauthorized: false };
 }
 const connection = new IORedis(redisUrl, redisOpts);
+
+// Rate-limit de logs de erro de conexão Redis (máx 1x a cada 30s para evitar flood no Render)
+let lastCampaignRedisErrLog = 0;
+connection.on('error', (err) => {
+    const now = Date.now();
+    if (now - lastCampaignRedisErrLog > 30000) {
+        lastCampaignRedisErrLog = now;
+        console.error(`[CRITICAL] [CAMPAIGN WORKER REDIS] Falha na conexão Redis: ${err?.message || err}`);
+    }
+});
 
 // Cliente Supabase Service Role
 const supabase = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_KEY, {
@@ -30,8 +42,8 @@ const getDelayUntilWindowOpenMs = (win) => {
     const allowedDays = Array.isArray(win.daysOfWeek) && win.daysOfWeek.length > 0 ? win.daysOfWeek : [1, 2, 3, 4, 5];
     const [sh, sm] = String(win.startHour || '08:00').split(':').map(Number);
     const [eh, em] = String(win.endHour || '19:00').split(':').map(Number);
-    const startMin = (sh || 8) * 60 + (sm || 0);
-    const endMin = (eh || 19) * 60 + (em || 0);
+    const startMin = (Number.isFinite(sh) ? sh : 8) * 60 + (Number.isFinite(sm) ? sm : 0);
+    const endMin = (Number.isFinite(eh) ? eh : 19) * 60 + (Number.isFinite(em) ? em : 0);
 
     try {
         const now = new Date();
@@ -45,7 +57,8 @@ const getDelayUntilWindowOpenMs = (win) => {
 
         const dayMap = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 };
         const wd = dayMap[parts.find(p => p.type === 'weekday')?.value] ?? now.getDay();
-        const hr = Number(parts.find(p => p.type === 'hour')?.value || 0);
+        const rawHr = Number(parts.find(p => p.type === 'hour')?.value || 0);
+        const hr = rawHr === 24 ? 0 : rawHr;
         const mn = Number(parts.find(p => p.type === 'minute')?.value || 0);
         const curMin = hr * 60 + mn;
 
@@ -121,14 +134,14 @@ const worker = new Worker('campaign-sender', async (job) => {
             .single();
 
         if (!campaign) return;
-        if (campaign.status === 'cancelled') {
-            console.log(`🛑 [WORKER] Campanha ${campaignId} cancelada. Ignorando envio para ${phone}.`);
+        if (campaign.status === 'cancelled' || campaign.status === 'completed') {
+            // Descarte silencioso de campanhas encerradas/canceladas
             return;
         }
         if (campaign.status === 'paused') {
-            console.log(`⏸️ [WORKER] Campanha ${campaignId} pausada. Reagendando ${phone} em 60s.`);
+            // Silencioso: apenas reagenda internamente sem gerar spam nos logs do Render
             await campaignQueue.add(`camp_${campaignId}_resume_${Date.now()}`, job.data, {
-                delay: 60_000,
+                delay: 180_000,
                 removeOnComplete: true,
                 removeOnFail: { count: 500 }
             });
@@ -201,30 +214,38 @@ const worker = new Worker('campaign-sender', async (job) => {
             await delay(waitMs);
         }
 
-        // 7. Envio real via Baileys v7 (texto ou mídia rica)
+        // 7. Envio real via Baileys v7 (texto ou mídia rica com suporte a .html e instrução curta em fonte pequena)
         const activeMedia = media || cfg.media || null;
         if (activeMedia?.url) {
+            const tinyInst = activeMedia.instruction ? formatTinyInstruction(activeMedia.instruction) : '';
+            const baseCaption = finalMessage || activeMedia.caption || '';
+            const composedCaption = activeMedia.type === 'ptt_live'
+                ? ''
+                : [tinyInst, baseCaption].filter(Boolean).join('\n\n');
+
             await sendMessage({
                 sessionId,
                 companyId,
                 to: phone,
                 type: activeMedia.type || 'image',
                 url: activeMedia.url,
-                caption: activeMedia.type === 'ptt_live' ? '' : (finalMessage || activeMedia.caption || ''),
+                caption: composedCaption,
                 fileName: activeMedia.fileName || undefined,
+                mimetype: activeMedia.mimetype || undefined,
                 ptt: activeMedia.type === 'ptt_live',
                 simulateRecordingSeconds: activeMedia.type === 'ptt_live' ? (Number(activeMedia.simulateRecordingSeconds) || 6) : undefined,
                 origin: 'campaign',
                 timingConfig: { min_delay_seconds: 2, max_delay_seconds: 6 }
             });
-            if (activeMedia.type === 'ptt_live' && finalMessage) {
+            if (activeMedia.type === 'ptt_live' && (tinyInst || finalMessage)) {
                 await delay(2500);
+                const pttFollowText = [tinyInst, finalMessage].filter(Boolean).join('\n\n');
                 await sendMessage({
                     sessionId,
                     companyId,
                     to: phone,
                     type: 'text',
-                    content: finalMessage,
+                    content: pttFollowText,
                     origin: 'campaign'
                 });
             }
@@ -238,7 +259,8 @@ const worker = new Worker('campaign-sender', async (job) => {
                 origin: 'campaign',
                 timingConfig: {
                     min_delay_seconds: antiBan.simulate_typing === false ? 0 : 2,
-                    max_delay_seconds: antiBan.simulate_typing === false ? 0 : 6
+                    max_delay_seconds: antiBan.simulate_typing === false ? 0 : 6,
+                    skip_presence: antiBan.simulate_typing === false
                 }
             });
         }
@@ -255,6 +277,21 @@ const worker = new Worker('campaign-sender', async (job) => {
         const enableAiFollowup = Boolean(campaign.enable_ai_followup ?? jobAiFollowup ?? false);
         const followupAgentId = campaign.followup_agent_id || jobAgentId || null;
         const aiWindowDays = Math.max(1, Math.min(Number(campaign.ai_window_days ?? jobWindowDays ?? 7), 90));
+
+        // 🎯 [LEAD TRACKER O(1)] Registra dossiê completo do lead + campanha + oferta + agente + instância
+        // para identificação instantânea (<1ms) assim que o lead responder no Baileys!
+        leadTracker.upsertLeadContext(companyId, {
+            lead_id: leadId || null,
+            lead_name: leadName || null,
+            phone,
+            jid: `${String(phone).replace(/\D/g, '')}@s.whatsapp.net`,
+            session_id: sessionId,
+            campaign_id: campaignId,
+            campaign_name: campaignName || 'Campanha',
+            agent_id: followupAgentId,
+            source: 'campaign',
+            offer_context: finalMessage || activeMedia?.caption || ''
+        });
 
         if (enableAiFollowup) {
             await Promise.all([
@@ -420,10 +457,27 @@ const worker = new Worker('campaign-sender', async (job) => {
     }
 });
 
+let lastCampaignWorkerErrLog = 0;
+
 worker.on('failed', (job, err) => {
-    console.error(`❌ [CAMPAIGN WORKER] Job ${job?.id} falhou:`, err?.message);
+    const msg = err?.message || String(err);
+    if (msg.includes('Missing key for job') || msg.includes('could not renew lock')) {
+        const now = Date.now();
+        if (now - lastCampaignWorkerErrLog > 30000) {
+            lastCampaignWorkerErrLog = now;
+            console.warn(`[WARN] [CAMPAIGN WORKER] Instabilidade transitória de lock/Redis (job ${job?.id}): ${msg}`);
+        }
+        return;
+    }
+    console.error(`[ERROR] [CAMPAIGN WORKER] Job ${job?.id} falhou: ${msg}`);
 });
 
 worker.on('error', (err) => {
-    console.error('❌ [CAMPAIGN WORKER] Erro interno do Worker:', err?.message);
+    const now = Date.now();
+    if (now - lastCampaignWorkerErrLog > 30000) {
+        lastCampaignWorkerErrLog = now;
+        const msg = err?.message || String(err);
+        const level = (msg.includes('ECONNREFUSED') || msg.includes('ETIMEDOUT')) ? 'CRITICAL' : 'WARN';
+        console.error(`[${level}] [CAMPAIGN WORKER] Erro interno do Worker: ${msg}`);
+    }
 });

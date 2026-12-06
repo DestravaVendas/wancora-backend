@@ -6,7 +6,7 @@ import {
     searchDrive, importDriveFiles, convertDocument, removeImportedFiles, downloadFileContent,
     listRemoteFiles
 } from "../controllers/cloudController.js";
-import { requireAuth } from "../middleware/auth.js";
+import { requireAuth, requireSessionTenant } from "../middleware/auth.js";
 import multer from 'multer';
 
 const router = express.Router();
@@ -31,7 +31,7 @@ router.post("/google/delete", deleteItems);
 router.post("/google/remove-import", removeImportedFiles); 
 router.post("/google/empty-trash", emptyTrashItems);
 router.post("/google/upload", upload.single('file'), uploadFileToDrive);
-router.post("/google/send-to-whatsapp", sendFileToContact);
+router.post("/google/send-to-whatsapp", requireSessionTenant, sendFileToContact);
 
 router.post("/google/search-live", searchDrive);
 router.post("/google/list-remote", listRemoteFiles); // NOVA ROTA
