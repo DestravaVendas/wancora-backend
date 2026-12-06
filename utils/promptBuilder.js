@@ -1,5 +1,6 @@
 // Engine de Montagem de Prompt (Backend Version - Node.js)
 // Deve ser mantido em sincronia com lib/ai/promptBuilder.ts
+import { buildBotStepsPromptSection } from '../services/ai/scriptSteps.js';
 
 const EMPATHY_AND_CONNECTION_INSTRUCTIONS = `
 <DIRETRIZ_EMPATIA>
@@ -76,6 +77,9 @@ PROTOCOLO ANTI-ROBÔ / ANTI-OUTRA IA (OBRIGATÓRIO — ECONOMIA DE TOKENS):
   4. MENSAGENS AUTOMÁTICAS: boas-vindas do WhatsApp Business, URAs, avisos de ausência, transferência automática para fila/equipe.
 - AO DETECTAR QUALQUER UM DESSES SINAIS OU GAFES DE OUTRA IA/ROBÔ: retorne EXATAMENTE e APENAS a tag "[NO_REPLY]" (sem nenhum outro texto!).
 - Assim o sistema entra em silêncio (quarentena), para imediatamente de gastar tokens e aguarda um HUMANO REAL assumir a conversa.
+
+PROTOCOLO DE DESCARTE / RECUSA DEFINITIVA (STOP DE CAMPANHA):
+- Se o contato recusar claramente a abordagem sem abertura para continuar (ex: "não tenho interesse", "pode tirar da lista", "não quero", "pare de mandar mensagens", "já temos isso e não queremos mudar") e não avançar mesmo após tentativa respeitosa, envie uma despedida curta e educada e adicione a tag "[DISCARD_LEAD]" no final da resposta (a tag é removida antes do envio e encerra automaticamente a campanha/cadência para este lead).
 </REGULAMENTO_WHATSAPP>
 `;
 
@@ -199,6 +203,10 @@ export const buildSystemPrompt = (agent) => {
         prompt += `- Sempre conduza a quebra de objeção pedindo para ligar rapidinho por 2 minutos OU, se o lead preferir, continuar ali mesmo pelo WhatsApp (e assim que ele aceitar, retome imediatamente a sequência lógica do Script).\n\n`;
         prompt += `${String(f.conditional_script).trim()}\n`;
         prompt += `=====================================================\n`;
+        const botStepsSection = buildBotStepsPromptSection(agent);
+        if (botStepsSection) {
+            prompt += `${botStepsSection}\n`;
+        }
     }
 
     // --- LÓGICA CORE DE COMPORTAMENTO E HUMANIZAÇÃO ---

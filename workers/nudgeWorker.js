@@ -216,10 +216,47 @@ const runNudgeCheck = async () => {
                 const nudgeCfg = agent.flow_config.nudge_config;
                 const readTimeoutMin = Math.max(5, Number(nudgeCfg.read_timeout_minutes) || 20);
                 const unreadFallbackMin = Math.max(readTimeoutMin, Number(nudgeCfg.unread_fallback_minutes) || 45);
-                const maxNudges = Math.max(1, Math.min(Number(nudgeCfg.max_nudges) || 2, 3));
+                let maxNudges = Math.max(1, Math.min(Number(nudgeCfg.max_nudges) || 2, 3));
                 const configuredMessages = Array.isArray(nudgeCfg.messages) && nudgeCfg.messages.length > 0
                     ? nudgeCfg.messages.map(s => String(s || '').trim()).filter(Boolean)
                     : ['?', 'Conseguiu ver minha mensagem?'];
+
+                // 4.1 📆 HARMONIA CADÊNCIA × REENGAJAMENTO:
+                // Se o lead possui cadência ativa/recente, respeita a política definida na cadência
+                // ('disable' = desativa nudge para não insistir demais | 'single' = no máximo 1 tentativa)
+                const phoneVariantsForCadence = [
+                    canonPhone,
+                    ...(canonPhone.startsWith('55') && canonPhone.length === 12
+                        ? [canonPhone.slice(0, 4) + '9' + canonPhone.slice(4)]
+                        : [])
+                ];
+                const { data: activeCadence } = await supabase
+                    .from('campaign_cadence_enrollments')
+                    .select('status, campaigns(cadence_config)')
+                    .eq('company_id', companyId)
+                    .in('phone', phoneVariantsForCadence)
+                    .in('status', ['active', 'replied'])
+                    .order('updated_at', { ascending: false })
+                    .limit(1)
+                    .maybeSingle();
+
+                if (activeCadence) {
+                    const cadCamp = Array.isArray(activeCadence.campaigns) ? activeCadence.campaigns[0] : activeCadence.campaigns;
+                    const nudgePolicy = cadCamp?.cadence_config?.nudge_policy || 'disable';
+                    if (nudgePolicy === 'disable') continue;
+                    if (nudgePolicy === 'single') maxNudges = 1;
+                }
+
+                // Se o lead está em um Fluxo Visual de Campanha ativo (ex: cadência de nós), não compete enviando nudge extra
+                const { data: activeFlowRun } = await supabase
+                    .from('campaign_flow_runs')
+                    .select('id, leads!inner(phone)')
+                    .eq('company_id', companyId)
+                    .in('status', ['running', 'waiting_delay', 'waiting_reply'])
+                    .in('leads.phone', phoneVariantsForCadence)
+                    .limit(1)
+                    .maybeSingle();
+                if (activeFlowRun) continue;
 
                 // 5. Checa se já atingiu o limite de nudges para este turno sem resposta
                 const nudgeKey = `ai:nudge:${companyId}:${canonPhone}:${lastUserMsg.whatsapp_id || lastUserMsg.id}`;

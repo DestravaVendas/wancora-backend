@@ -7,6 +7,17 @@ import {
     validateFlowGraph
 } from '../lib/flowSchemas.js';
 import { enrollLeadInFlow, simulateFlowDryRun } from '../services/flow/flowExecutionEngine.js';
+import { computeNextRunAt } from '../utils/recurrenceHelper.js';
+
+const extractFlowRecurrence = (nodes = [], status = 'draft') => {
+    const trig = (Array.isArray(nodes) ? nodes : []).find(n => n?.type === 'trigger');
+    const rec = trig?.data?.recurrence_config;
+    if (trig?.data?.trigger_source === 'cron' && rec?.enabled) {
+        const next = status === 'active' ? computeNextRunAt(rec, new Date()) : null;
+        return { recurrence_config: rec, next_run_at: next ? next.toISOString() : null };
+    }
+    return { recurrence_config: { enabled: false }, next_run_at: null };
+};
 
 const supabase = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_KEY, {
     auth: { persistSession: false }
@@ -17,7 +28,7 @@ export const listFlows = async (req, res) => {
         const companyId = req.user?.companyId || req.companyId;
         const { data, error } = await supabase
             .from('campaign_flows')
-            .select('id, name, description, objective, status, version, session_id, anti_ban_config, orchestrator_enabled, metrics, last_audited_at, created_at, updated_at')
+            .select('id, name, description, objective, status, version, session_id, anti_ban_config, orchestrator_enabled, recurrence_config, next_run_at, last_run_at, metrics, last_audited_at, created_at, updated_at')
             .eq('company_id', companyId)
             .neq('status', 'archived')
             .order('updated_at', { ascending: false });
@@ -86,12 +97,15 @@ export const createFlow = async (req, res) => {
             }
         }
 
+        const recMeta = extractFlowRecurrence(payload.nodes, payload.status);
+
         const { data: flow, error } = await supabase
             .from('campaign_flows')
             .insert({
                 company_id: companyId,
                 created_by: req.user?.id || null,
                 ...payload,
+                ...recMeta,
                 version: 1
             })
             .select()
@@ -150,9 +164,11 @@ export const updateFlow = async (req, res) => {
         const graphChanged = updates.nodes !== undefined || updates.edges !== undefined;
         const nextVersion = graphChanged ? (existing.version || 1) + 1 : (existing.version || 1);
 
+        const recMeta = extractFlowRecurrence(nextNodes, nextStatus);
+
         const { data: updated, error: updErr } = await supabase
             .from('campaign_flows')
-            .update({ ...updates, version: nextVersion })
+            .update({ ...updates, ...recMeta, version: nextVersion })
             .eq('id', id)
             .eq('company_id', companyId)
             .select()
@@ -223,9 +239,11 @@ export const setFlowStatus = async (req, res) => {
             }
         }
 
+        const recMeta = extractFlowRecurrence(flow.nodes, status);
+
         const { data: updated, error } = await supabase
             .from('campaign_flows')
-            .update({ status })
+            .update({ status, ...recMeta })
             .eq('id', id)
             .eq('company_id', companyId)
             .select()

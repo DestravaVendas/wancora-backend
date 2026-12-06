@@ -116,7 +116,7 @@ const worker = new Worker('campaign-sender', async (job) => {
         // 1. Obter estado atual da Campanha
         const { data: campaign } = await supabase
             .from('campaigns')
-            .select('status, execution_mode, warmup_config, stats, enable_ai_followup, followup_agent_id, ai_window_days')
+            .select('status, execution_mode, warmup_config, stats, enable_ai_followup, followup_agent_id, ai_window_days, cadence_config')
             .eq('id', campaignId)
             .single();
 
@@ -269,6 +269,49 @@ const worker = new Worker('campaign-sender', async (job) => {
                 aiStateStore.resumeAI(companyId, phone),
                 aiStateStore.appendSessionTurn(companyId, phone, 'model', finalMessage || `[Mídia: ${activeMedia?.type}]`)
             ]);
+        }
+
+        // 8.1 📆 MATRÍCULA AUTOMÁTICA EM CADÊNCIA MULTI-DIAS (Dia 2, Dia 4, Dia 6, Dia 7...)
+        const cadenceCfg = campaign.cadence_config || job.data?.cadenceConfig;
+        if (cadenceCfg?.enabled && Array.isArray(cadenceCfg.steps) && cadenceCfg.steps.length > 0) {
+            const firstFollowup = cadenceCfg.steps[0];
+            const firstOffsetDays = Math.max(1, Number(firstFollowup.day_offset) || 2);
+            const fullSteps = [
+                { day_offset: 0, label: 'Dia 0 (Envio Inicial)', message: finalMessage || '' },
+                ...cadenceCfg.steps
+            ];
+            const nowMs = Date.now();
+            const nextSendAt = new Date(nowMs + firstOffsetDays * 24 * 60 * 60 * 1000).toISOString();
+            const cleanCadencePhone = String(phone).replace(/\D/g, '');
+
+            // Encerra matrículas antigas ativas do mesmo lead nesta campanha (evita duplicidade em recorrências)
+            supabase.from('campaign_cadence_enrollments')
+                .update({ status: 'completed', next_send_at: null, updated_at: new Date(nowMs).toISOString() })
+                .eq('campaign_id', campaignId)
+                .eq('phone', cleanCadencePhone)
+                .eq('status', 'active')
+                .then(() => supabase.from('campaign_cadence_enrollments')
+                    .insert({
+                        company_id: companyId,
+                        campaign_id: campaignId,
+                        lead_id: leadId || null,
+                        session_id: sessionId,
+                        phone: cleanCadencePhone,
+                        lead_name: leadName || '',
+                        variables: variables || {},
+                        cadence_steps: fullSteps,
+                        current_step_index: 1,
+                        status: 'active',
+                        last_sent_at: new Date(nowMs).toISOString(),
+                        next_send_at: nextSendAt
+                    }))
+                .then((res) => {
+                    const enrErr = res?.error;
+                    if (enrErr && !String(enrErr.message || '').includes('does not exist')) {
+                        console.warn(`⚠️ [CADENCE] Erro ao matricular ${phone}: ${enrErr.message}`);
+                    }
+                })
+                .catch(() => {});
         }
 
         // 9. Atualiza campaign_leads + stats (incluindo métricas A/B)

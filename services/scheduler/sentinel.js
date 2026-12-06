@@ -7,6 +7,7 @@ import { getSessionId } from "../../controllers/whatsappController.js";
 import { scheduleMeeting, handoffAndReport, checkAvailability, searchFiles, sendFile } from "../ai/agentTools.js";
 import { Logger } from "../../utils/logger.js";
 import { buildSystemPrompt } from "../../utils/promptBuilder.js";
+import { expandBotStepCommands } from "../ai/scriptSteps.js";
 import getRedisClient from "../redisClient.js";
 import { EventEmitter } from "events";
 
@@ -972,6 +973,99 @@ export const internalProcessAI = async (messageData) => {
         }
         if (FAREWELL_REGEX.test(String(userMessage || '').trim())) {
             sessionShouldClose = true;
+        }
+
+        // 🛑 [DESCARTE / STOP DE CAMPANHA] Quando o lead recusa definitivamente e não avança
+        let shouldDiscardLead = false;
+        if (finalReply && /\[(DISCARD_LEAD|STOP_CADENCE)\]/i.test(finalReply)) {
+            shouldDiscardLead = true;
+            sessionShouldClose = true;
+            finalReply = finalReply.replace(/\[(DISCARD_LEAD|STOP_CADENCE)\]/gi, '').trim();
+        }
+
+        // 🤖 [MOTOR HÍBRIDO — BOT EXECUTOR] Expande comandos [BOT_STEP: ID] para o texto oficial
+        if (finalReply && /\[BOT_STEP:\s*[A-Z0-9_]+\]/i.test(finalReply)) {
+            const expanded = expandBotStepCommands(finalReply, agent, {
+                leadName: lead?.name || '',
+                companyName: lead?.company_name || ''
+            });
+            if (expanded.expandedSteps.length > 0) {
+                console.log(`   🤖 [BOT_STEP] IA comandou etapa(s) [${expanded.expandedSteps.join(', ')}] — texto oficial expandido pelo Bot local.`);
+                finalReply = expanded.text;
+            }
+        }
+
+        // Marca cadência ativa deste lead como 'replied' (IA assumiu o atendimento) ou 'discarded' (recusa)
+        const phoneVariants = (() => {
+            const d = String(phone || '').replace(/\D/g, '');
+            const set = new Set([d]);
+            if (d.startsWith('55') && d.length === 12) set.add(d.slice(0, 4) + '9' + d.slice(4));
+            if (d.startsWith('55') && d.length === 13 && d[4] === '9') set.add(d.slice(0, 4) + d.slice(5));
+            return Array.from(set).filter(Boolean);
+        })();
+
+        if (phoneVariants.length > 0) {
+            if (shouldDiscardLead) {
+                console.log(`   🚫 [DESCARTE IA] Encerrando cadências/campanhas ativas para ${phone} (recusa definitiva).`);
+                supabase.from('campaign_cadence_enrollments')
+                    .update({
+                        status: 'discarded',
+                        discard_reason: 'Recusa definitiva identificada pela IA',
+                        updated_at: new Date().toISOString()
+                    })
+                    .eq('company_id', company_id)
+                    .in('phone', phoneVariants)
+                    .in('status', ['active', 'replied', 'paused'])
+                    .then(() => {})
+                    .catch(() => {});
+
+                // Encerra também eventuais Fluxos Visuais ativos para este lead
+                if (lead?.id) {
+                    supabase.from('campaign_flow_runs')
+                        .update({
+                            status: 'stopped',
+                            updated_at: new Date().toISOString()
+                        })
+                        .eq('company_id', company_id)
+                        .eq('lead_id', lead.id)
+                        .in('status', ['running', 'waiting_delay', 'waiting_reply'])
+                        .then(() => {})
+                        .catch(() => {});
+                }
+
+                // Marca tag DESCARTADO_IA no lead para evitar re-envio em recorrências futuras
+                supabase.from('leads')
+                    .select('id, tags')
+                    .eq('company_id', company_id)
+                    .in('phone', phoneVariants)
+                    .limit(1)
+                    .maybeSingle()
+                    .then(({ data: ldRow }) => {
+                        if (!ldRow) return;
+                        const currTags = Array.isArray(ldRow.tags) ? ldRow.tags : [];
+                        if (!currTags.includes('DESCARTADO_IA')) {
+                            supabase.from('leads')
+                                .update({ tags: [...currTags, 'DESCARTADO_IA'] })
+                                .eq('id', ldRow.id)
+                                .then(() => {})
+                                .catch(() => {});
+                        }
+                    })
+                    .catch(() => {});
+            } else {
+                // Lead respondeu → pausa/finaliza a cadência fria para a IA assumir 100%
+                supabase.from('campaign_cadence_enrollments')
+                    .update({
+                        status: 'replied',
+                        replied_at: new Date().toISOString(),
+                        updated_at: new Date().toISOString()
+                    })
+                    .eq('company_id', company_id)
+                    .in('phone', phoneVariants)
+                    .eq('status', 'active')
+                    .then(() => {})
+                    .catch(() => {});
+            }
         }
 
         // 🤖 [ANTI-BOT / ANTI-IA GUARD — CAMADA 3] Se o próprio Gemini identificou outra IA, gafe de IA ou robô

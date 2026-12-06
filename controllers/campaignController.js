@@ -1,6 +1,7 @@
 import { createClient } from "@supabase/supabase-js";
 import { GoogleGenAI } from "@google/genai";
 import { resolveSpintax } from "../utils/spintax.js";
+import { computeNextRunAt } from "../utils/recurrenceHelper.js";
 import { campaignQueue } from "../workers/campaignQueue.js";
 import { sendMessage } from "../services/baileys/sender.js";
 import { getSessionId } from "./whatsappController.js";
@@ -96,7 +97,9 @@ export const createCampaign = async (req, res) => {
         scheduledAt = null,
         enableAiFollowup = false,
         followupAgentId = null,
-        aiWindowDays = 7
+        aiWindowDays = 7,
+        cadenceConfig = null,
+        recurrenceConfig = null
     } = req.body || {};
 
     if (!companyId || !String(name || '').trim()) {
@@ -306,7 +309,43 @@ export const createCampaign = async (req, res) => {
             ? Math.max(0, scheduledDate.getTime() - Date.now())
             : 0;
 
-        // 3. Cria Registro da Campanha no Supabase (usa warmup_config JSONB existente)
+        // Normaliza Cadência Multi-Dias (Dia 0, Dia 2, Dia 4, Dia 6, Dia 7...)
+        const normalizedCadence = cadenceConfig?.enabled && Array.isArray(cadenceConfig.steps) && cadenceConfig.steps.length > 0
+            ? {
+                enabled: true,
+                nudge_policy: cadenceConfig.nudge_policy === 'single' ? 'single' : 'disable',
+                steps: cadenceConfig.steps
+                    .filter(s => s && String(s.message || '').trim().length > 0)
+                    .map((s, idx) => ({
+                        day_offset: Math.max(1, Number(s.day_offset) || ((idx + 1) * 2)),
+                        label: String(s.label || `Dia ${Number(s.day_offset) || ((idx + 1) * 2)}`).slice(0, 80),
+                        message: String(s.message || '').trim()
+                    }))
+                    .sort((a, b) => a.day_offset - b.day_offset)
+            }
+            : { enabled: false, nudge_policy: 'disable', steps: [] };
+
+        // Normaliza Recorrência Programada (mensal, semanal, intervalo, datas personalizadas)
+        const normalizedRecurrence = recurrenceConfig?.enabled
+            ? {
+                enabled: true,
+                mode: ['monthly_days', 'weekly_days', 'interval_days', 'custom_dates'].includes(recurrenceConfig.mode)
+                    ? recurrenceConfig.mode
+                    : 'monthly_days',
+                time: String(recurrenceConfig.time || '09:00'),
+                timezone: String(recurrenceConfig.timezone || normalizedConfig.scheduleWindow.timezone || 'America/Sao_Paulo'),
+                days_of_month: Array.isArray(recurrenceConfig.days_of_month) ? recurrenceConfig.days_of_month.map(Number) : [1],
+                days_of_week: Array.isArray(recurrenceConfig.days_of_week) ? recurrenceConfig.days_of_week.map(Number) : [1],
+                interval_days: Math.max(1, Number(recurrenceConfig.interval_days) || 30),
+                custom_dates: Array.isArray(recurrenceConfig.custom_dates) ? recurrenceConfig.custom_dates.map(String) : []
+            }
+            : { enabled: false };
+
+        const nextRunAt = normalizedRecurrence.enabled
+            ? computeNextRunAt(normalizedRecurrence, scheduledDate)
+            : null;
+
+        // 3. Cria Registro da Campanha no Supabase
         const { data: campaign, error: campError } = await supabase
             .from('campaigns')
             .insert({
@@ -317,6 +356,9 @@ export const createCampaign = async (req, res) => {
                 status: baseDelayMs > 0 ? 'scheduled' : 'processing',
                 execution_mode: normalizedConfig.antiBan.preset === 'safe' ? 'warmup' : 'standard',
                 warmup_config: normalizedConfig,
+                cadence_config: normalizedCadence,
+                recurrence_config: normalizedRecurrence,
+                next_run_at: nextRunAt ? nextRunAt.toISOString() : null,
                 total_leads: recipients.length,
                 processed_count: 0,
                 failed_count: 0,
@@ -342,6 +384,9 @@ export const createCampaign = async (req, res) => {
             company_id: companyId,
             campaign_id: campaign.id,
             lead_id: r.leadId || null,
+            phone: r.phone,
+            lead_name: r.name || null,
+            variables: r.variables || {},
             status: 'pending'
         }));
 
@@ -555,7 +600,7 @@ export const getCampaignReport = async (req, res) => {
             supabase.from('campaigns').select('*').eq('id', id).eq('company_id', companyId).single(),
             supabase
                 .from('campaign_leads')
-                .select('id, lead_id, status, sent_at, error_log, leads(name, phone)')
+                .select('id, lead_id, phone, lead_name, status, sent_at, error_log, leads(name, phone)')
                 .eq('campaign_id', id)
                 .order('sent_at', { ascending: false, nullsFirst: false })
                 .limit(100)
@@ -596,6 +641,7 @@ export const deleteCampaign = async (req, res) => {
 
         if (!existing) return res.status(404).json({ error: "Campanha não encontrada." });
 
+        await supabase.from('campaign_cadence_enrollments').delete().eq('campaign_id', id).catch?.(() => {});
         await supabase.from('campaign_leads').delete().eq('campaign_id', id);
         const { error } = await supabase
             .from('campaigns')
@@ -644,7 +690,7 @@ export const retryCampaign = async (req, res) => {
 
         let leadsQuery = supabase
             .from('campaign_leads')
-            .select('id, lead_id, status, leads(name, phone)')
+            .select('id, lead_id, phone, lead_name, variables, status, leads(name, phone)')
             .eq('campaign_id', id);
 
         if (onlyFailed) {
@@ -654,7 +700,7 @@ export const retryCampaign = async (req, res) => {
         const { data: rows, error: lErr } = await leadsQuery;
         if (lErr) throw lErr;
 
-        const eligible = (rows || []).filter(r => r?.leads?.phone);
+        const eligible = (rows || []).filter(r => r?.leads?.phone || r?.phone);
         if (eligible.length === 0) {
             return res.status(400).json({ error: "Nenhum destinatário pendente ou com falha encontrado para reenviar." });
         }
@@ -716,9 +762,9 @@ export const retryCampaign = async (req, res) => {
                 campaignName: nextName,
                 companyId,
                 leadId: row.lead_id,
-                phone: row.leads.phone,
-                leadName: row.leads.name || 'Cliente',
-                variables: {},
+                phone: (Array.isArray(row.leads) ? row.leads[0]?.phone : row.leads?.phone) || row.phone,
+                leadName: (Array.isArray(row.leads) ? row.leads[0]?.name : row.leads?.name) || row.lead_name || 'Cliente',
+                variables: row.variables || {},
                 variant,
                 sequenceIndex: i,
                 messageTemplate: tpl,

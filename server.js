@@ -19,6 +19,8 @@ import { startAgendaWorker } from './workers/agendaWorker.js';
 import { startRetentionWorker } from './workers/retentionWorker.js';
 import { startRecoveryWatchdog } from './workers/recoveryWorker.js';
 import { startNudgeWorker } from './workers/nudgeWorker.js';
+import { startCadenceWorker } from './workers/cadenceWorker.js';
+import { startRecurrenceWorker } from './workers/recurrenceWorker.js';
 import { startSupervisorWorker } from './workers/supervisorWorker.js';
 import { startOrchestratorWorker } from './workers/orchestratorWorker.js';
 import { startGuardianWorker } from './services/scheduler/guardianWorker.js'; // NOVO: Wancora Guardian
@@ -249,6 +251,8 @@ app.listen(PORT, '0.0.0.0', () => {
             startRetentionWorker(); 
             startRecoveryWatchdog(); // 🛡️ Anti-Vácuo: detecta e recupera mensagens perdidas
             startNudgeWorker(); // 🔔 Reengajamento Inteligente (visualizou e ignorou / ritmo)
+            startCadenceWorker(); // 📆 Cadências Multi-Dias (Dia 0, 2, 4, 6, 7...)
+            startRecurrenceWorker(); // 🔁 Campanhas Recorrentes (mensal, semanal, intervalo, datas)
             startSupervisorWorker(); // 🤖 Relatórios de status via WhatsApp para o admin
             startGuardianWorker(); // 👁️ Wancora Guardian: Monitora Baileys e Gemini API
             startOrchestratorWorker(); // 🧠 IA Orquestradora & Supervisora de Campanhas
