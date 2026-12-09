@@ -17,7 +17,12 @@
 // =============================================================================
 
 import crypto from 'crypto';
+import { createClient } from '@supabase/supabase-js';
 import getRedisClient from '../redisClient.js';
+
+const supabaseFallback = (process.env.SUPABASE_URL && process.env.SUPABASE_KEY)
+    ? createClient(process.env.SUPABASE_URL, process.env.SUPABASE_KEY, { auth: { persistSession: false } })
+    : null;
 
 const MAX_RAM_LEADS = 5000;
 const MAX_MESSAGES_PER_LEAD = 20;
@@ -44,14 +49,17 @@ export const generateTrackingCode = () => {
 
 /**
  * Normaliza telefone brasileiro para chave canônica (unifica 8 e 9 dígitos + DDI 55).
+ * Números internacionais vindos de JID (@s.whatsapp.net) já possuem DDI e não recebem prefixo 55.
  */
 export const canonicalizePhone = (input) => {
     if (!input) return '';
-    const raw = String(input).split('@')[0].replace(/\D/g, '');
+    const strInput = String(input);
+    const isFromJid = strInput.includes('@');
+    const raw = strInput.split('@')[0].replace(/\D/g, '');
     if (!raw) return '';
-    // Se tiver 10 ou 11 dígitos sem DDI, assume Brasil (55)
+    // Se vier sem JID (planilha/input local BR) com 10 ou 11 dígitos, assume Brasil (55)
     let digits = raw;
-    if (digits.length === 10 || digits.length === 11) {
+    if (!isFromJid && (digits.length === 10 || digits.length === 11)) {
         digits = `55${digits}`;
     }
     // Unifica 9º dígito BR: 55 + DD + 9 + 8 dígitos (13) -> 55 + DD + 8 dígitos (12)
@@ -181,6 +189,9 @@ const migrateRecordIfPhoneResolved = (oldKey, newKey, rec) => {
         existingTarget.campaign_id = existingTarget.campaign_id || rec.campaign_id;
         existingTarget.campaign_name = existingTarget.campaign_name || rec.campaign_name;
         existingTarget.agent_id = existingTarget.agent_id || rec.agent_id;
+        if (typeof rec.ai_authorized === 'boolean' && existingTarget.ai_authorized === null) {
+            existingTarget.ai_authorized = rec.ai_authorized;
+        }
         existingTarget.offer_context = existingTarget.offer_context || rec.offer_context;
         primaryStore.delete(oldKey);
         attachIndexes(newKey, existingTarget);
@@ -207,7 +218,7 @@ export const leadTracker = {
      * Atualiza/cria o dossiê de rastreamento de um lead em RAM + espelho Redis.
      * Chamar ao disparar campanha, cadência, fluxo, receber mensagem ou sincronizar CRM.
      */
-    upsertLeadContext: (companyId, data = {}) => {
+    upsertLeadContext: (companyId, data = {}, { skipRedisMirror = false } = {}) => {
         if (!companyId) return null;
 
         const incomingJid = data.jid || (data.remote_jid && !String(data.remote_jid).includes('@lid') ? data.remote_jid : null);
@@ -254,6 +265,7 @@ export const leadTracker = {
                 campaign_name: null,
                 cadence_id: null,
                 agent_id: null,
+                ai_authorized: null,
                 source: null,
                 offer_context: null,
                 last_tracking_code: null,
@@ -294,6 +306,7 @@ export const leadTracker = {
         if (data.campaign_name) rec.campaign_name = data.campaign_name;
         if (data.cadence_id) rec.cadence_id = data.cadence_id;
         if (data.agent_id) rec.agent_id = data.agent_id;
+        if (typeof data.ai_authorized === 'boolean') rec.ai_authorized = data.ai_authorized;
         if (data.source) rec.source = data.source;
         if (data.offer_context) rec.offer_context = data.offer_context;
 
@@ -305,7 +318,9 @@ export const leadTracker = {
         attachIndexes(primaryKey, rec);
         evictIfNeeded();
 
-        mirrorToRedisAsync(primaryKey, rec);
+        if (!skipRedisMirror) {
+            mirrorToRedisAsync(primaryKey, rec);
+        }
         return rec;
     },
 
@@ -350,7 +365,7 @@ export const leadTracker = {
             agent_id,
             source,
             offer_context
-        });
+        }, { skipRedisMirror: true });
         if (!rec) return { trackingCode: null, record: null };
 
         const primaryKey = findExistingPrimaryKeyInRam(companyId, {
@@ -429,7 +444,11 @@ export const leadTracker = {
         // 1. Hot-path RAM (< 0.05ms)
         const ramKey = findExistingPrimaryKeyInRam(companyId, { phone, jid, lid, leadId, trackingCode });
         if (ramKey && primaryStore.has(ramKey)) {
-            return primaryStore.get(ramKey);
+            const rec = primaryStore.get(ramKey);
+            if (!companyId || rec?.company_id === companyId) {
+                return rec;
+            }
+            return null;
         }
 
         // 2. Fallback Redis (cold-start após restart do Render)
@@ -448,10 +467,12 @@ export const leadTracker = {
                     const rawDirect = await redis.get(`trk:rec:${directKey}`);
                     if (rawDirect) {
                         const parsed = JSON.parse(rawDirect);
-                        evictIfNeeded();
-                        primaryStore.set(directKey, parsed);
-                        attachIndexes(directKey, parsed);
-                        return parsed;
+                        if (!companyId || parsed?.company_id === companyId) {
+                            evictIfNeeded();
+                            primaryStore.set(directKey, parsed);
+                            attachIndexes(directKey, parsed);
+                            return parsed;
+                        }
                     }
                 }
                 if (lid) {
@@ -466,6 +487,9 @@ export const leadTracker = {
                 const raw = await redis.get(`trk:rec:${targetKey}`);
                 if (raw) {
                     const parsed = JSON.parse(raw);
+                    if (companyId && parsed?.company_id !== companyId) {
+                        return null;
+                    }
                     evictIfNeeded();
                     primaryStore.set(targetKey, parsed);
                     attachIndexes(targetKey, parsed);
@@ -504,6 +528,198 @@ export const leadTracker = {
         }
 
         return results;
+    },
+
+    /**
+     * Identificação inteligente de fallback para mensagens vindas de @lid/JID diferente
+     * que ainda não está no identity_map:
+     * 1) Correspondência exata (ou trecho >= 12 chars) entre mensagem citada/enviada e last_messages (direction === 'out')
+     * 2) Similaridade de nome do perfil (pushName vs lead_name) dentro da janela de 72h na mesma instância
+     * Proteção contra homônimos: se houver 2+ candidatos qualificados, aborta (retorna null).
+     * Nunca grava link_identities permanente no banco baseado apenas em substring de nome.
+     */
+    resolveByMessageOrProfile: async (companyId, { sessionId = null, quotedText = null, pushName = null, lid = null, maxWindowMs = 72 * 60 * 60 * 1000 } = {}) => {
+        if (!companyId) return null;
+        const norm = (s) => String(s || '')
+            .normalize('NFD')
+            .replace(/[\u0300-\u036f]/g, '')
+            .toLowerCase()
+            .replace(/\s+/g, ' ')
+            .trim();
+
+        const normQuoted = norm(quotedText);
+        const normPush = norm(pushName);
+        const now = Date.now();
+        const ramCandidates = [];
+
+        for (const [primaryKey, rec] of primaryStore.entries()) {
+            if (rec.company_id !== companyId) continue;
+            if (!rec.phone && !rec.jid) continue;
+
+            const updatedAtMs = rec.updated_at ? new Date(rec.updated_at).getTime() : 0;
+            if (updatedAtMs && (now - updatedAtMs) > maxWindowMs) continue;
+
+            let score = 0;
+            let matchedByQuote = false;
+            if (sessionId && rec.session_id === sessionId) score += 0.15;
+
+            // Critério 1: Correspondência exata da última mensagem enviada pela campanha
+            if (normQuoted.length >= 12 && Array.isArray(rec.last_messages)) {
+                for (const m of rec.last_messages) {
+                    if (m.direction !== 'out' || !m.content) continue;
+                    const normOut = norm(m.content);
+                    if (!normOut) continue;
+                    if (normOut === normQuoted || (normQuoted.length >= 20 && (normOut.includes(normQuoted) || normQuoted.includes(normOut)))) {
+                        score += 1.0;
+                        matchedByQuote = true;
+                        break;
+                    }
+                }
+            }
+
+            // Critério 2: Similaridade de nome do perfil (pushName vs lead_name) + recência
+            if (normPush.length >= 3 && rec.lead_name) {
+                const normLead = norm(rec.lead_name);
+                if (normLead && normLead !== 'cliente') {
+                    if (normLead === normPush) {
+                        score += 0.85;
+                    } else if (normLead.includes(normPush) || normPush.includes(normLead)) {
+                        score += 0.65;
+                    } else {
+                        const pushTokens = new Set(normPush.split(' ').filter(t => t.length >= 3));
+                        const leadTokens = normLead.split(' ').filter(t => t.length >= 3);
+                        if (pushTokens.size > 0 && leadTokens.length > 0) {
+                            const overlap = leadTokens.filter(t => pushTokens.has(t)).length;
+                            const ratio = overlap / Math.max(pushTokens.size, leadTokens.length);
+                            if (ratio >= 0.6) score += ratio * 0.7;
+                        }
+                    }
+                }
+            }
+
+            if (score >= 0.75) {
+                ramCandidates.push({ primaryKey, rec, score, matchedByQuote });
+            }
+        }
+
+        // Só aceita se houver match único inequívoco (evita fundir homônimos ex: "João" / "Maria")
+        if (ramCandidates.length === 1) {
+            const bestMatch = ramCandidates[0];
+            if (lid && !bestMatch.rec.lid && bestMatch.matchedByQuote) {
+                bestMatch.rec.lid = lid;
+                attachIndexes(bestMatch.primaryKey, bestMatch.rec);
+                mirrorToRedisAsync(bestMatch.primaryKey, bestMatch.rec);
+            }
+            return bestMatch.rec;
+        }
+        if (ramCandidates.length > 1) {
+            return null;
+        }
+
+        // 🔄 FALLBACK COLD-START (pós-restart do servidor): busca no Supabase por mensagem exata citada ou nome similar em disparos recentes (72h)
+        if (supabaseFallback && (normQuoted.length >= 12 || normPush.length >= 3)) {
+            try {
+                const sinceIso = new Date(now - maxWindowMs).toISOString();
+                let resolvedPhone = null;
+                let resolvedName = null;
+                let matchedByQuote = false;
+
+                if (normQuoted.length >= 12) {
+                    const { data: outMsgs } = await supabaseFallback
+                        .from('messages')
+                        .select('remote_jid, content, created_at')
+                        .eq('company_id', companyId)
+                        .eq('from_me', true)
+                        .gte('created_at', sinceIso)
+                        .not('remote_jid', 'like', '%@g.us')
+                        .not('remote_jid', 'like', '%@lid')
+                        .order('created_at', { ascending: false })
+                        .limit(120);
+
+                    const quotePhones = new Set();
+                    for (const om of (outMsgs || [])) {
+                        const normOut = norm(om.content);
+                        if (!normOut) continue;
+                        if (normOut === normQuoted || (normQuoted.length >= 20 && (normOut.includes(normQuoted) || normQuoted.includes(normOut)))) {
+                            const p = String(om.remote_jid || '').split('@')[0].replace(/\D/g, '');
+                            if (p) quotePhones.add(p);
+                        }
+                    }
+                    if (quotePhones.size === 1) {
+                        resolvedPhone = Array.from(quotePhones)[0];
+                        matchedByQuote = true;
+                    }
+                }
+
+                if (!resolvedPhone && normPush.length >= 3) {
+                    const { data: recentLeads } = await supabaseFallback
+                        .from('campaign_leads')
+                        .select('phone, lead_name, sent_at')
+                        .eq('company_id', companyId)
+                        .eq('status', 'sent')
+                        .gte('sent_at', sinceIso)
+                        .order('sent_at', { ascending: false })
+                        .limit(150);
+
+                    const nameMatches = new Map();
+                    for (const rl of (recentLeads || [])) {
+                        const normLead = norm(rl.lead_name);
+                        if (!normLead || normLead === 'cliente') continue;
+                        if (normLead === normPush || normLead.includes(normPush) || normPush.includes(normLead)) {
+                            const p = String(rl.phone || '').replace(/\D/g, '');
+                            if (p) nameMatches.set(p, rl.lead_name);
+                        }
+                    }
+                    // Aborta se mais de 1 telefone tem o mesmo nome/substring
+                    if (nameMatches.size === 1) {
+                        const [[onlyPhone, onlyName]] = Array.from(nameMatches.entries());
+                        resolvedPhone = onlyPhone;
+                        resolvedName = onlyName;
+                    }
+                }
+
+                if (resolvedPhone && resolvedPhone.length >= 10) {
+                    const hydrated = leadTracker.upsertLeadContext(companyId, {
+                        phone: resolvedPhone,
+                        jid: `${resolvedPhone}@s.whatsapp.net`,
+                        lid: matchedByQuote ? (lid || null) : null,
+                        lead_name: resolvedName || pushName || null,
+                        session_id: sessionId || null
+                    });
+                    // 🛡️ Nunca chamar link_identities permanente no DB baseado apenas em nome/substring!
+                    if (lid && matchedByQuote) {
+                        supabaseFallback.rpc('link_identities', {
+                            p_lid: lid,
+                            p_phone: `${resolvedPhone}@s.whatsapp.net`,
+                            p_company_id: companyId
+                        }).then(() => {}).catch(() => {});
+                    }
+                    return hydrated;
+                }
+            } catch {}
+        }
+
+        return null;
+    },
+
+    /**
+     * Remove vínculo de campanha em RAM + Redis quando o usuário clica em STOP (encerrar campanha definitivamente).
+     */
+    revokeCampaignFromRam: (companyId, campaignId) => {
+        if (!companyId || !campaignId) return 0;
+        let cleared = 0;
+        for (const [primaryKey, rec] of primaryStore.entries()) {
+            if (rec.company_id === companyId && rec.campaign_id === campaignId) {
+                rec.campaign_id = null;
+                rec.campaign_name = null;
+                rec.agent_id = null;
+                rec.offer_context = null;
+                rec.updated_at = new Date().toISOString();
+                mirrorToRedisAsync(primaryKey, rec);
+                cleared++;
+            }
+        }
+        return cleared;
     },
 
     /**

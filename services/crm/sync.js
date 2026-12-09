@@ -18,16 +18,29 @@ const isLeadLocked = async (companyId, phone) => {
     const lockKey = `lead_lock:${companyId}:${phone}`;
     
     if (redis && redis.status === 'ready') {
-        // SET NX EX atômico — elimina janela de race condition entre GET e SET
-        const acquired = await redis.set(lockKey, '1', 'EX', 5, 'NX');
-        return acquired !== 'OK';
-    } else {
-        // Fallback em memória
-        if (leadLock.has(lockKey)) return true;
-        leadLock.add(lockKey);
-        setTimeout(() => leadLock.delete(lockKey), 5000);
-        return false;
+        try {
+            // SET NX EX atômico — elimina janela de race condition entre GET e SET
+            const acquired = await redis.set(lockKey, '1', 'EX', 5, 'NX');
+            return acquired !== 'OK';
+        } catch {}
     }
+    // Fallback em memória
+    if (leadLock.has(lockKey)) return true;
+    leadLock.add(lockKey);
+    const t = setTimeout(() => leadLock.delete(lockKey), 5000);
+    if (typeof t.unref === 'function') t.unref();
+    return false;
+};
+
+const releaseLeadLock = async (companyId, phone) => {
+    const lockKey = `lead_lock:${companyId}:${phone}`;
+    leadLock.delete(lockKey);
+    try {
+        const redis = getRedisClient();
+        if (redis && redis.status === 'ready') {
+            await redis.del(lockKey);
+        }
+    } catch {}
 };
 
 const safeSupabaseCall = async (operation, retries = 3) => {
@@ -121,7 +134,7 @@ export const upsertContactsBulk = async (contactsArray) => {
         console.warn(`⚠️ [SYNC] Bulk upsert falhou (possível erro de constraint), tentando individual...`);
         for (const c of validContacts) {
              try {
-                await upsertContact(c.jid, c.company_id, c.name, c.profile_pic_url, !!c.name, null, c.is_business, c.verified_name, { push_name: c.push_name, is_ignored: c.is_ignored });
+                await upsertContact(c.jid, c.company_id, c.name, c.profile_pic_url, !!c.name, c.lid || null, c.is_business, c.verified_name, { push_name: c.push_name, is_ignored: c.is_ignored });
              } catch (singleErr) {}
         }
     }
@@ -162,9 +175,7 @@ export const upsertContact = async (jid, companyId, incomingName = null, profile
             updateData.profile_pic_updated_at = new Date(); 
         }
 
-        await safeSupabaseCall(async () => {
-            await supabase.from('contacts').upsert(updateData, { onConflict: 'company_id, jid' });
-        });
+        await safeSupabaseCall(() => supabase.from('contacts').upsert(updateData, { onConflict: 'company_id, jid' }));
 
         if (lid) {
             const cleanLid = normalizeJid(lid);
@@ -177,7 +188,9 @@ export const upsertContact = async (jid, companyId, incomingName = null, profile
                 });
             }
         }
-    } catch (e) {}
+    } catch (e) {
+        console.warn(`⚠️ [SYNC] Falha upsertContact (${jid}):`, e?.message || e);
+    }
 };
 
 export const ensureLeadExists = async (jid, companyId, pushName, myJid) => {
@@ -227,9 +240,13 @@ export const ensureLeadExists = async (jid, companyId, pushName, myJid) => {
     if (purePhone.length < 8 || purePhone.length > 15) return null;
 
     
-    // 🛡️ LOCK: Evita que duas mensagens do mesmo lead criem dois registros no Supabase
-    const locked = await isLeadLocked(companyId, purePhone);
-    if (locked) return null;
+    // 🛡️ LOCK: Evita que duas mensagens do mesmo lead criem dois registros no Supabase (com 1 retry curto)
+    let locked = await isLeadLocked(companyId, purePhone);
+    if (locked) {
+        await new Promise(r => setTimeout(r, 400));
+        locked = await isLeadLocked(companyId, purePhone);
+        if (locked) return null;
+    }
     
     try {
         const { data: contact } = await safeSupabaseCall(() => 
@@ -253,13 +270,18 @@ export const ensureLeadExists = async (jid, companyId, pushName, myJid) => {
             await supabase.from('contacts').update({ push_name: pushName, updated_at: new Date() }).eq('jid', contactLookupJid).eq('company_id', companyId);
         }
 
-        // Busca variantes com/sem 9º dígito BR para jamais duplicar lead no CRM
-        const phoneVariants = [purePhone];
+        // Busca variantes com/sem 9º dígito BR e sem DDI 55 (10/11 dígitos) para jamais duplicar lead no CRM
+        const phoneVariantSet = new Set([purePhone]);
         if (purePhone.startsWith('55') && purePhone.length === 13 && purePhone[4] === '9') {
-            phoneVariants.push(purePhone.slice(0, 4) + purePhone.slice(5));
+            phoneVariantSet.add(purePhone.slice(0, 4) + purePhone.slice(5)); // 55 + DD + 8
+            phoneVariantSet.add(purePhone.slice(2)); // DD + 9 + 8 (11 dígitos)
+            phoneVariantSet.add(purePhone.slice(2, 4) + purePhone.slice(5)); // DD + 8 (10 dígitos)
         } else if (purePhone.startsWith('55') && purePhone.length === 12) {
-            phoneVariants.push(purePhone.slice(0, 4) + '9' + purePhone.slice(4));
+            phoneVariantSet.add(purePhone.slice(0, 4) + '9' + purePhone.slice(4)); // 55 + DD + 9 + 8
+            phoneVariantSet.add(purePhone.slice(2)); // DD + 8 (10 dígitos)
+            phoneVariantSet.add(purePhone.slice(2, 4) + '9' + purePhone.slice(4)); // DD + 9 + 8 (11 dígitos)
         }
+        const phoneVariants = Array.from(phoneVariantSet);
 
         const { data: existing } = await safeSupabaseCall(() => 
             supabase.from('leads').select('id, name').in('phone', phoneVariants).eq('company_id', companyId).limit(1).maybeSingle()
@@ -271,7 +293,7 @@ export const ensureLeadExists = async (jid, companyId, pushName, myJid) => {
             const newNameIsGood = finalName && !isGenericName(finalName, purePhone);
 
             if (currentNameIsBad && newNameIsGood) {
-                await supabase.from('leads').update({ name: finalName }).eq('id', existing.id);
+                await supabase.from('leads').update({ name: finalName }).eq('id', existing.id).eq('company_id', companyId);
             }
             return existing.id;
         }
@@ -346,6 +368,8 @@ export const ensureLeadExists = async (jid, companyId, pushName, myJid) => {
     } catch (e) {
         Logger.error('baileys', `Erro ao criar lead ${purePhone}`, { error: e.message }, companyId);
         return null;
+    } finally {
+        await releaseLeadLock(companyId, purePhone);
     }
 };
 

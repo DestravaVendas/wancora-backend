@@ -28,6 +28,7 @@ const supabase = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_KEY
 export const sessions = new Map();
 const retries = new Map();
 const reconnectTimers = new Map(); // Controla timers pendentes para cancelar em 401/403/deleteSession
+const postOpenTimers = new Map(); // Controla timers pós-open (PASS-2, presence, recovery) para limpar em killSession
 const startingSessions = new Set(); // Previne race condition de 2 startSession simultâneos (440 conflict)
 let watchdogRunning = false;
 // 🔴 [ANTI-BAN] Sessões encerradas por logout (401/403 - loggedOut).
@@ -36,6 +37,14 @@ const bannedSessions = new Set();
 const sessionLocks = new Map(); // 🛡️ [LOCK] Heartbeats das travas
 const pairingCache = new Map(); // 🛡️ [PAIRING] Cache curto para evitar regeneração em loop (TTL 45s)
 const pairingInFlight = new Map(); // 🛡️ [PAIRING] Evita chamadas concorrentes duplicadas ao Baileys
+
+const clearPostOpenTimers = (sessionId) => {
+    const timers = postOpenTimers.get(sessionId);
+    if (Array.isArray(timers)) {
+        for (const t of timers) clearTimeout(t);
+        postOpenTimers.delete(sessionId);
+    }
+};
 
 // =============================================================================
 // ⚡ CACHES EM RAM PADRÃO EVOLUTION API (ZERO BLOQUEIO DE REDIS NO SOCKET)
@@ -69,23 +78,34 @@ const createTtlCache = (defaultTtlMs = 600_000, maxSize = 2000) => {
             store.set(key, { value, expiresAt: Date.now() + ttlMs });
         },
         del: (key) => { store.delete(key); },
+        delBySuffix: (suffix) => {
+            for (const k of store.keys()) {
+                if (k === suffix || k.endsWith(`:${suffix}`)) store.delete(k);
+            }
+        },
         flushAll: () => { store.clear(); },
         destroy: () => { clearInterval(pruneTimer); store.clear(); }
     };
 };
 
-// Cache em RAM das últimas 500 mensagens enviadas (para retry instantâneo de Bad MAC em getMessage)
+// Cache em RAM das últimas 500 mensagens enviadas (escopado por sessionId — multi-tenant seguro)
 const sentMessageStore = createTtlCache(30 * 60 * 1000, 500);
-// Cache em RAM de metadados de grupos (evita flood de groupMetadata na Meta)
+// Cache em RAM de metadados de grupos (escopado por sessionId — evita colisão entre instâncias)
 const groupMetadataCache = createTtlCache(5 * 60 * 1000, 500);
 
-export const cacheSentMessage = (sentMsg) => {
+export const cacheSentMessage = (sentMsg, sessionId = null) => {
     if (!sentMsg?.key?.id || !sentMsg?.message) return;
-    sentMessageStore.set(sentMsg.key.id, sentMsg.message);
+    const key = sessionId ? `${sessionId}:${sentMsg.key.id}` : sentMsg.key.id;
+    sentMessageStore.set(key, sentMsg.message);
 };
 
-export const invalidateGroupMetadataCache = (jid) => {
-    if (jid) groupMetadataCache.del(jid);
+export const invalidateGroupMetadataCache = (jid, sessionId = null) => {
+    if (!jid) return;
+    if (sessionId) {
+        groupMetadataCache.del(`${sessionId}:${jid}`);
+    } else {
+        groupMetadataCache.delBySuffix(jid);
+    }
 };
 
 const isSessionBanned = async (sessionId) => {
@@ -191,6 +211,7 @@ const checkIsBusiness = async (sock) => {
 };
 
 export const killSession = async (sessionId, { keepLock = false } = {}) => {
+    clearPostOpenTimers(sessionId);
     if (sessions.has(sessionId)) {
         console.log(`💀 [CONNECTION] Matando sessão ${sessionId} (Hard Kill)...`);
         
@@ -263,6 +284,11 @@ setInterval(async () => {
 
                 // 🔴 [BLOQUEIO ANTI-BAN] Sessões banidas (401/403 - loggedOut) NUNCA são restauradas (Hard Rule §12.3)
                 if (await isSessionBanned(dbSess.session_id)) {
+                    continue;
+                }
+
+                // Evita colisão 440 se já existe startSession ou reconnectTimer ativo para esta sessão
+                if (startingSessions.has(dbSess.session_id) || reconnectTimers.has(dbSess.session_id)) {
                     continue;
                 }
 
@@ -386,7 +412,7 @@ export const startSession = async (sessionId, companyId) => {
             // PADRÃO EVOLUTION API: Caches síncronos em RAM (evita Stream Errored (ack) e Bad MAC quando Redis oscila)
             msgRetryCounterCache,
             userDevicesCache,
-            cachedGroupMetadata: async (jid) => groupMetadataCache.get(jid),
+            cachedGroupMetadata: async (jid) => groupMetadataCache.get(`${sessionId}:${jid}`),
             // ANTI-BAN & BAILEYS v7 OFICIAL: Assinatura limpa
             browser: Browsers.macOS('Chrome'),
             // REALTIME PURO: Desliga 100% o download de histórico antigo na origem
@@ -405,8 +431,8 @@ export const startSession = async (sessionId, companyId) => {
             
             getMessage: async (key) => {
                 if (!key?.id) return undefined;
-                // 1. Hot-path RAM (0.01ms — padrão Evolution API para retry instantâneo de Bad MAC)
-                const cachedProto = sentMessageStore.get(key.id);
+                // 1. Hot-path RAM escopado por sessionId (0.01ms — padrão Evolution API para retry de Bad MAC)
+                const cachedProto = sentMessageStore.get(`${sessionId}:${key.id}`) || sentMessageStore.get(key.id);
                 if (cachedProto) return cachedProto;
 
                 // 2. Fallback Supabase caso seja mensagem anterior ao boot
@@ -478,7 +504,7 @@ export const startSession = async (sessionId, companyId) => {
 
                 const isCryptoError = errorMsg.includes('authenticate data') || errorMsg.includes('Signal') || errorMsg.includes('Bad MAC');
                 const isConflict = errorMsg.includes('Stream Errored (conflict)') || statusCode === 440 || statusCode === 515 || statusCode === 428;
-                const isLoggedOut = statusCode === DisconnectReason.loggedOut || statusCode === 403;
+                const isLoggedOut = statusCode === DisconnectReason.loggedOut || statusCode === 401 || statusCode === 403;
 
                 // Reclassificação correta de severidade para o Render
                 if (isLoggedOut) {
@@ -591,9 +617,9 @@ export const startSession = async (sessionId, companyId) => {
                         }
 
                         if (groupsList.length > 0) {
-                            // Alimenta o cache em RAM de metadados de grupo (padrão Evolution API)
+                            // Alimenta o cache em RAM de metadados de grupo (escopado por sessionId)
                             for (const g of groupsList) {
-                                if (g?.id) groupMetadataCache.set(g.id, g);
+                                if (g?.id) groupMetadataCache.set(`${sessionId}:${g.id}`, g);
                             }
                             await handleGroupsUpsert(groupsList, companyId);
                             console.log(`👥 [GROUPS ${passLabel}] ${groupsList.length} grupos/comunidades sincronizados em bulk para ${sessionId}.`);
@@ -623,16 +649,15 @@ export const startSession = async (sessionId, companyId) => {
 
                 // Executa a sincronização inicial completa imediatamente (não bloqueia o Event Loop)
                 runGroupsFullSync('BOOT', true).catch(() => {});
-                // 2ª passagem silenciosa aos 25s para capturar grupos extras entregues tardiamente pela Meta
-                setTimeout(() => runGroupsFullSync('PASS-2', false), 25000);
-
-                setTimeout(() => subscribeToRecentChats(sock, companyId), 8000);
-
+                // Cancela timers antigos (caso reconexão rápida) e registra os novos para cleanup em killSession
+                clearPostOpenTimers(sessionId);
+                const tPass2 = setTimeout(() => runGroupsFullSync('PASS-2', false), 25000);
+                const tPresence = setTimeout(() => subscribeToRecentChats(sock, companyId), 8000);
                 // 🛡️ [ANTI-VÁCUO PÓS-RECONEXÃO] Varre conversas recentes sem resposta 15s após conectar
-                // Garante que nenhum lead que mandou mensagem enquanto o WhatsApp caiu fique no vácuo
-                setTimeout(() => {
+                const tRecovery = setTimeout(() => {
                     triggerSessionRecovery(sessionId, companyId).catch(() => {});
                 }, 15000);
+                postOpenTimers.set(sessionId, [tPass2, tPresence, tRecovery]);
             }
         });
 

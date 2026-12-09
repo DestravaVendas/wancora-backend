@@ -25,13 +25,14 @@ function isPrivateIPv4(ip) {
 }
 
 function isPrivateIPv6(ip) {
-    const normalized = ip.toLowerCase();
-    if (normalized === '::1' || normalized === '::') return true;
+    const normalized = ip.toLowerCase().split('%')[0]; // Remove zone ID se existir
+    if (normalized === '::1' || normalized === '::' || normalized === '0:0:0:0:0:0:0:1' || normalized === '0:0:0:0:0:0:0:0') return true;
     if (normalized.startsWith('fc') || normalized.startsWith('fd')) return true; // Unique local fc00::/7
-    if (normalized.startsWith('fe80:')) return true; // Link-local
-    // Bloqueia qualquer IPv4-mapped IPv6 (tanto ::ffff:127.0.0.1 quanto hex ::ffff:7f00:1)
-    if (normalized.startsWith('::ffff:')) return true;
-    if (normalized.startsWith('64:ff9b::')) return true; // NAT64
+    if (/^fe[89ab][0-9a-f]:/.test(normalized)) return true; // Link-local fe80::/10 completo
+    if (normalized.startsWith('ff')) return true; // Multicast ff00::/8
+    // Bloqueia qualquer IPv4-mapped IPv6 (comprimido ::ffff:... ou expandido 0:0:0:0:0:ffff:...)
+    if (normalized.startsWith('::ffff:') || /^0+:0+:0+:0+:0+:ffff:/.test(normalized)) return true;
+    if (normalized.startsWith('64:ff9b::') || normalized.startsWith('0064:ff9b:')) return true; // NAT64
     return false;
 }
 

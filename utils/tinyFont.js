@@ -30,7 +30,8 @@ export const toTinyFont = (input) => {
 };
 
 export const formatTinyInstruction = (instruction, maxLen = TINY_INSTRUCTION_MAX_LEN) => {
-    const clean = String(instruction || '').replace(/\*/g, '').replace(/\s+/g, ' ').trim().slice(0, maxLen);
+    const normalized = String(instruction || '').replace(/\*/g, '').replace(/\s+/g, ' ').trim();
+    const clean = Array.from(normalized).slice(0, maxLen).join('');
     if (!clean) return '';
     return `*${toTinyFont(clean)}*`;
 };

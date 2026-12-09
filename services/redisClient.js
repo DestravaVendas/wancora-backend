@@ -14,8 +14,14 @@ const getRedisClient = () => {
             return null;
         }
         
-        // Oculta senha nos logs para segurança
-        const safeUrl = redisUrl.replace(/:[^:]*@/, ':***@');
+        // Oculta senha nos logs para segurança (suporta senhas contendo ':')
+        let safeUrl = 'redis://***';
+        try {
+            const parsed = new URL(redisUrl);
+            safeUrl = `${parsed.protocol}//${parsed.username ? `${parsed.username}:***@` : ''}${parsed.host}${parsed.pathname || ''}`;
+        } catch {
+            safeUrl = redisUrl.replace(/:[^@]*@/, ':***@');
+        }
         logger.info(`🔌 [REDIS] Conectando a: ${safeUrl}`);
         
         redisClient = new Redis(redisUrl, {
@@ -28,12 +34,14 @@ const getRedisClient = () => {
             },
             reconnectOnError: (err) => {
                 const targetError = "READONLY";
-                if (err.message.includes(targetError)) {
+                if (String(err?.message || '').includes(targetError)) {
                     return true;
                 }
             },
             // TLS configuration for Render (se URL for rediss://)
-            tls: redisUrl.startsWith('rediss://') ? { rejectUnauthorized: false } : undefined
+            tls: redisUrl.startsWith('rediss://')
+                ? { rejectUnauthorized: process.env.REDIS_TLS_REJECT_UNAUTHORIZED === 'true' }
+                : undefined
         });
 
         let lastRedisErrorLog = 0;

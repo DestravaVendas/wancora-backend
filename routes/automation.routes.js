@@ -9,9 +9,14 @@ import {
     updateCampaignStatus,
     getCampaignReport,
     deleteCampaign,
-    retryCampaign
+    retryCampaign,
+    getCampaignOptouts,
+    addCampaignOptout,
+    reactivateCampaignOptout,
+    reanalyzeCampaign
 } from "../controllers/campaignController.js";
 import { sendAppointmentConfirmation } from '../controllers/appointmentController.js';
+import { runDailyCampaignDigestForCompany } from '../workers/dailyCampaignDigestWorker.js';
 import { requireAuth } from "../middleware/auth.js";
 
 const router = express.Router();
@@ -80,7 +85,24 @@ router.post("/campaigns/test-send", requireAuth, sendCampaignTest);
 router.post("/campaigns/ai-rewrite", requireAuth, aiRewriteCampaignCopy);
 router.post("/campaigns/:id/status", requireAuth, updateCampaignStatus);
 router.post("/campaigns/:id/retry", requireAuth, retryCampaign);
+router.post("/campaigns/:id/reanalyze", requireAuth, reanalyzeCampaign);
 router.get("/campaigns/:id/report", requireAuth, getCampaignReport);
+router.get("/campaigns/:id/optouts", requireAuth, getCampaignOptouts);
+router.post("/campaigns/:id/optouts", requireAuth, addCampaignOptout);
+router.post("/campaigns/optouts/:optoutId/reactivate", requireAuth, reactivateCampaignOptout);
+router.post("/campaigns/daily-digest/run", requireAuth, async (req, res) => {
+    try {
+        const companyId = req.user.companyId;
+        const { sendToWhatsapp = false, hoursBack = 24 } = req.body || {};
+        const digest = await runDailyCampaignDigestForCompany(companyId, {
+            sendToWhatsapp: Boolean(sendToWhatsapp),
+            hoursBack: Math.max(1, Math.min(Number(hoursBack) || 24, 168))
+        });
+        return res.json({ success: true, digest });
+    } catch (err) {
+        return res.status(500).json({ error: err.message || 'Falha ao gerar relatório diário.' });
+    }
+});
 router.delete("/campaigns/:id", requireAuth, deleteCampaign);
 
 export default router;

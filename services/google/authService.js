@@ -4,6 +4,53 @@ import crypto from 'crypto';
 import { createClient } from "@supabase/supabase-js";
 
 const OAUTH_STATE_TTL_MS = 15 * 60 * 1000; // 15 minutos
+const ENC_PREFIX = 'enc:v1:';
+
+const getEncryptionKey = () => {
+    const raw = (process.env.OAUTH_TOKEN_ENCRYPTION_KEY || '').trim();
+    if (!raw) return null;
+    if (/^[0-9a-fA-F]{64}$/.test(raw)) {
+        return Buffer.from(raw, 'hex');
+    }
+    // Fallback determinístico SHA-256 caso seja passada como passphrase
+    return crypto.createHash('sha256').update(raw, 'utf8').digest();
+};
+
+export const encryptToken = (plaintext) => {
+    if (!plaintext || typeof plaintext !== 'string') return plaintext;
+    if (plaintext.startsWith(ENC_PREFIX)) return plaintext;
+    const key = getEncryptionKey();
+    if (!key) {
+        console.warn('⚠️ [GOOGLE AUTH] OAUTH_TOKEN_ENCRYPTION_KEY não configurada — token salvo sem criptografia.');
+        return plaintext;
+    }
+    const iv = crypto.randomBytes(12);
+    const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+    const encrypted = Buffer.concat([cipher.update(plaintext, 'utf8'), cipher.final()]);
+    const tag = cipher.getAuthTag();
+    return `${ENC_PREFIX}${iv.toString('hex')}:${tag.toString('hex')}:${encrypted.toString('hex')}`;
+};
+
+export const decryptToken = (stored) => {
+    if (!stored || typeof stored !== 'string') return stored;
+    if (!stored.startsWith(ENC_PREFIX)) {
+        // Migração transparente: tokens legados em texto claro continuam funcionando
+        return stored;
+    }
+    const key = getEncryptionKey();
+    if (!key) {
+        throw new Error('OAUTH_TOKEN_ENCRYPTION_KEY ausente para decifrar credenciais do Google Drive.');
+    }
+    const parts = stored.slice(ENC_PREFIX.length).split(':');
+    if (parts.length !== 3) {
+        throw new Error('Token OAuth criptografado em formato inválido.');
+    }
+    const [ivHex, tagHex, dataHex] = parts;
+    const decipher = crypto.createDecipheriv('aes-256-gcm', key, Buffer.from(ivHex, 'hex'));
+    decipher.setAuthTag(Buffer.from(tagHex, 'hex'));
+    const decrypted = Buffer.concat([decipher.update(Buffer.from(dataHex, 'hex')), decipher.final()]);
+    return decrypted.toString('utf8');
+};
 
 const getStateSecret = () => {
     const secret = process.env.INTERNAL_API_SECRET || process.env.GOOGLE_CLIENT_SECRET;
@@ -96,11 +143,11 @@ export const handleAuthCallback = async (code, companyId) => {
     const oauth2 = google.oauth2({ version: 'v2', auth: oauth2Client });
     const { data: userInfo } = await oauth2.userinfo.get();
 
-    // Upsert Tokens
+    // Upsert Tokens (criptografados em repouso com AES-256-GCM quando OAUTH_TOKEN_ENCRYPTION_KEY estiver ativa)
     const payload = {
         company_id: companyId,
         email: userInfo.email,
-        access_token: tokens.access_token,
+        access_token: encryptToken(tokens.access_token),
         token_type: tokens.token_type,
         expiry_date: tokens.expiry_date,
         updated_at: new Date()
@@ -108,7 +155,7 @@ export const handleAuthCallback = async (code, companyId) => {
 
     // Só atualiza refresh_token se vier um novo (para não sobrescrever com null em re-auths parciais)
     if (tokens.refresh_token) {
-        payload.refresh_token = tokens.refresh_token;
+        payload.refresh_token = encryptToken(tokens.refresh_token);
     }
 
     const { error } = await supabase
@@ -135,11 +182,27 @@ export const getAuthenticatedClient = async (companyId) => {
         throw new Error("Integração com Google Drive não encontrada ou inválida.");
     }
 
+    const plainAccessToken = decryptToken(config.access_token);
+    const plainRefreshToken = decryptToken(config.refresh_token);
+
+    // Migração transparente: se chave AES-256-GCM está ativa e token no DB ainda estava em texto claro, regrava cifrado em background
+    if (getEncryptionKey() && (!String(config.refresh_token).startsWith(ENC_PREFIX) || (config.access_token && !String(config.access_token).startsWith(ENC_PREFIX)))) {
+        supabase.from('integrations_google')
+            .update({
+                access_token: encryptToken(plainAccessToken),
+                refresh_token: encryptToken(plainRefreshToken),
+                updated_at: new Date()
+            })
+            .eq('company_id', companyId)
+            .then(() => {})
+            .catch(() => {});
+    }
+
     const oauth2Client = createOAuthClient();
     
     oauth2Client.setCredentials({
-        access_token: config.access_token,
-        refresh_token: config.refresh_token,
+        access_token: plainAccessToken,
+        refresh_token: plainRefreshToken,
         expiry_date: config.expiry_date,
         token_type: config.token_type
     });
@@ -151,8 +214,8 @@ export const getAuthenticatedClient = async (companyId) => {
                 console.log(`🔄 [GOOGLE] Token renovado para ${companyId}`);
                 const updatePayload = {
                     updated_at: new Date(),
-                    ...(tokens.access_token ? { access_token: tokens.access_token } : {}),
-                    ...(tokens.refresh_token ? { refresh_token: tokens.refresh_token } : {}),
+                    ...(tokens.access_token ? { access_token: encryptToken(tokens.access_token) } : {}),
+                    ...(tokens.refresh_token ? { refresh_token: encryptToken(tokens.refresh_token) } : {}),
                     ...(tokens.expiry_date ? { expiry_date: tokens.expiry_date } : {}),
                 };
                 await supabase.from('integrations_google')

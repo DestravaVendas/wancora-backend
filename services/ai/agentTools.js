@@ -5,8 +5,11 @@ import { normalizeJid } from "../../utils/wppParsers.js";
 import { getDriveClient } from "../../utils/googleDrive.js";
 
 const MAX_DRIVE_SEND_BYTES = 25 * 1024 * 1024; // 25MB (evita OOM em RAM)
+const DRIVE_ID_REGEX = /^[a-zA-Z0-9_-]{10,128}$/;
 
-const supabase = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_KEY);
+const supabase = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_KEY, {
+    auth: { persistSession: false }
+});
 
 /**
  * Ferramenta: Buscar Arquivos no Google Drive
@@ -83,19 +86,31 @@ export const searchFiles = async (companyId, query, folderId = null) => {
 /**
  * Ferramenta: Enviar Arquivo do Google Drive via WhatsApp
  */
-export const sendFile = async (companyId, remoteJid, googleId) => {
+export const sendFile = async (companyId, remoteJid, googleId, preferredSessionId = null, allowedFolderId = null) => {
     try {
+        const safeGoogleId = String(googleId || '').trim();
+        if (!DRIVE_ID_REGEX.test(safeGoogleId)) {
+            return { success: false, error: "ID de arquivo do Google Drive inválido." };
+        }
+
         const drive = await getDriveClient(companyId);
         if (!drive) return { success: false, error: "Integração com Google Drive não configurada." };
 
-        // 1. Busca metadados do arquivo (incluindo size e webViewLink para proteção anti-OOM)
+        // 1. Busca metadados do arquivo (incluindo parents para validação de escopo de pasta)
         const fileMetadata = await drive.files.get({
-            fileId: googleId,
-            fields: 'id, name, mimeType, size, webViewLink'
+            fileId: safeGoogleId,
+            fields: 'id, name, mimeType, size, webViewLink, parents, trashed'
         });
 
-        const { name, mimeType, size, webViewLink } = fileMetadata.data;
-        const sessionId = await getSessionId(companyId);
+        const { name, mimeType, size, webViewLink, parents, trashed } = fileMetadata.data;
+        if (trashed) {
+            return { success: false, error: "Arquivo não disponível (está na lixeira)." };
+        }
+        if (allowedFolderId && (!Array.isArray(parents) || !parents.includes(allowedFolderId))) {
+            return { success: false, error: "Acesso negado: o arquivo não pertence à pasta autorizada para este agente." };
+        }
+
+        const sessionId = preferredSessionId || await getSessionId(companyId);
         if (!sessionId) return { success: false, error: "Sessão do WhatsApp não encontrada." };
 
         if (size && Number(size) > MAX_DRIVE_SEND_BYTES) {
@@ -111,11 +126,14 @@ export const sendFile = async (companyId, remoteJid, googleId) => {
 
         // 2. Baixa o conteúdo do arquivo
         const res = await drive.files.get(
-            { fileId: googleId, alt: 'media' },
-            { responseType: 'arraybuffer' }
+            { fileId: safeGoogleId, alt: 'media' },
+            { responseType: 'arraybuffer', maxContentLength: MAX_DRIVE_SEND_BYTES }
         );
 
         const buffer = Buffer.from(res.data);
+        if (buffer.length > MAX_DRIVE_SEND_BYTES) {
+            return { success: false, error: "Arquivo excede o limite de 25MB para envio direto pelo WhatsApp." };
+        }
 
         // 3. Envia via Gateway detectando mídia nativa (foto, vídeo, áudio ou documento)
         const sendType = mimeType?.startsWith('image/')
@@ -162,7 +180,26 @@ export const scheduleMeeting = async (companyId, leadId, title, dateISO, descrip
             return { success: false, error: "A data informada no agendamento é inválida. Por favor, forneça o parâmetro 'dateISO' com uma data e hora válidas (ex: YYYY-MM-DDTHH:mm:ss-03:00)." };
         }
 
+        // Rejeita datas no passado (tolerância de 1 min)
+        if (safeDate.getTime() < Date.now() - 60_000) {
+            return { success: false, error: "Não é possível agendar em uma data ou horário que já passou. Ofereça outro horário futuro." };
+        }
+
         const endTime = new Date(safeDate.getTime() + 30 * 60000);
+
+        // Verifica conflito com agendamentos confirmados no mesmo intervalo
+        const { data: conflicts } = await supabase
+            .from('appointments')
+            .select('id, start_time, end_time')
+            .eq('company_id', companyId)
+            .eq('status', 'confirmed')
+            .lt('start_time', endTime.toISOString())
+            .gt('end_time', safeDate.toISOString())
+            .limit(1);
+
+        if (conflicts && conflicts.length > 0) {
+            return { success: false, error: "Este horário já está ocupado na agenda. Consulte check_availability e ofereça outro horário livre." };
+        }
 
         const { data, error } = await supabase.from('appointments').insert({
             company_id: companyId,
@@ -188,7 +225,7 @@ export const scheduleMeeting = async (companyId, leadId, title, dateISO, descrip
 /**
  * Ferramenta: Transferir para Humano e Enviar Relatório
  */
-export const handoffAndReport = async (companyId, leadId, remoteJid, summary, reason, reportingPhones) => {
+export const handoffAndReport = async (companyId, leadId, remoteJid, summary, reason, reportingPhones, preferredSessionId = null) => {
     try {
         // 1. Pausa o Bot no banco (espelho visual) — resolve leadId por telefone se vier null
         let targetLeadId = leadId;
@@ -206,8 +243,8 @@ export const handoffAndReport = async (companyId, leadId, remoteJid, summary, re
             await supabase.from('leads').update({ bot_status: 'paused' }).eq('id', targetLeadId).eq('company_id', companyId);
         }
 
-        // 2. Notifica o Cliente via Gateway (origin: 'ai' evita eco)
-        const sessionId = await getSessionId(companyId);
+        // 2. Notifica o Cliente via Gateway usando a instância correta da conversa (multi-instância seguro)
+        const sessionId = preferredSessionId || await getSessionId(companyId);
         if (sessionId) {
             await whatsappGateway.sendText({
                 sessionId,
@@ -251,42 +288,53 @@ export const handoffAndReport = async (companyId, leadId, remoteJid, summary, re
  * Ferramenta (NOVA): Consultar Disponibilidade da Agenda
  * Retorna os horários já OCUPADOS no dia solicitado para a IA não alucinar.
  */
-export const checkAvailability = async (companyId, dateISO) => {
+export const checkAvailability = async (companyId, dateISO, timezone = 'America/Sao_Paulo') => {
     try {
         const safeDate = new Date(dateISO);
         if (!dateISO || isNaN(safeDate.getTime())) {
             return { success: false, error: "Data inválida para checagem da agenda. Use o fomato ISO 8601 (ex: YYYY-MM-DD)." };
         }
 
+        let safeTz = 'America/Sao_Paulo';
+        try {
+            if (timezone && typeof timezone === 'string') {
+                new Intl.DateTimeFormat('en-US', { timeZone: timezone });
+                safeTz = timezone;
+            }
+        } catch {}
+
         const dateOnly = String(dateISO).slice(0, 10);
-        const startOfDay = new Date(`${dateOnly}T00:00:00-03:00`);
-        const endOfDay = new Date(`${dateOnly}T23:59:59.999-03:00`);
+        // Calcula início e fim do dia com folga de fuso (+/-14h) e filtra pelo dia local exato no fuso configurado
+        const probeStart = new Date(`${dateOnly}T00:00:00Z`);
+        const queryStart = new Date(probeStart.getTime() - 14 * 3600_000);
+        const queryEnd = new Date(probeStart.getTime() + 38 * 3600_000);
 
         const { data, error } = await supabase
             .from('appointments')
             .select('start_time, end_time, title')
             .eq('company_id', companyId)
             .eq('status', 'confirmed') // Só pega os confirmados
-            .gte('start_time', startOfDay.toISOString())
-            .lte('start_time', endOfDay.toISOString())
+            .gte('start_time', queryStart.toISOString())
+            .lte('start_time', queryEnd.toISOString())
             .order('start_time', { ascending: true });
 
         if (error) throw error;
 
-        // Se não tiver nada, o dia está todo livre
-        if (!data || data.length === 0) {
+        const dayFormatter = new Intl.DateTimeFormat('en-CA', { timeZone: safeTz, year: 'numeric', month: '2-digit', day: '2-digit' });
+        const dayAppointments = (data || []).filter(app => dayFormatter.format(new Date(app.start_time)) === dateOnly);
+
+        if (dayAppointments.length === 0) {
             return { success: true, message: "A agenda está TOTALMENTE LIVRE neste dia. Você pode oferecer qualquer horário comercial (ex: 09h às 18h)." };
         }
 
-        // Retorna os slots ocupados no fuso de Brasília (America/Sao_Paulo)
-        const occupiedSlots = data.map(app => ({
-            inicio: new Date(app.start_time).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit', timeZone: 'America/Sao_Paulo' }),
-            fim: new Date(app.end_time).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit', timeZone: 'America/Sao_Paulo' })
+        const occupiedSlots = dayAppointments.map(app => ({
+            inicio: new Date(app.start_time).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit', timeZone: safeTz }),
+            fim: new Date(app.end_time).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit', timeZone: safeTz })
         }));
 
         return { 
             success: true, 
-            message: "ATENÇÃO: A agenda possui os seguintes horários OCUPADOS neste dia. Você DEVE oferecer horários diferentes destes.",
+            message: `ATENÇÃO: A agenda possui os seguintes horários OCUPADOS neste dia (${safeTz}). Você DEVE oferecer horários diferentes destes.`,
             occupied_slots: occupiedSlots
         };
 

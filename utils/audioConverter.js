@@ -6,12 +6,14 @@ import fs from 'fs';
 import path from 'path';
 import os from 'os';
 import { promisify } from 'util';
-import { assertSafeExternalUrl } from './urlGuard.js';
+import { assertSafeExternalUrlWithDns } from './urlGuard.js';
 
 const writeFile = promisify(fs.writeFile);
 const readFile = promisify(fs.readFile);
 const unlink = promisify(fs.unlink);
 const MAX_AUDIO_BYTES = 25 * 1024 * 1024; // 25MB anti-OOM
+const FFMPEG_TIMEOUT_MS = 45000;
+const FFPROBE_TIMEOUT_MS = 10000;
 
 /**
  * Converte áudio para OGG/Opus, gera Waveform e extrai Duração.
@@ -19,13 +21,13 @@ const MAX_AUDIO_BYTES = 25 * 1024 * 1024; // 25MB anti-OOM
  * @returns {Promise<{ buffer: Buffer, waveform: number[], duration: number }>}
  */
 export const convertAudioToOpus = async (url) => {
-    assertSafeExternalUrl(url);
+    await assertSafeExternalUrlWithDns(url);
     const tempId = crypto.randomUUID();
     const inputPath = path.join(os.tmpdir(), `input_${tempId}`);
     const outputPath = path.join(os.tmpdir(), `output_${tempId}.ogg`);
 
     try {
-        // 1. Download (com proteção anti-SSRF, sem redirects, timeout e limite de tamanho)
+        // 1. Download (com proteção anti-SSRF + DNS, sem redirects, timeout e limite de tamanho)
         const response = await axios({
             method: 'GET',
             url: url,
@@ -38,9 +40,10 @@ export const convertAudioToOpus = async (url) => {
 
         await writeFile(inputPath, response.data);
 
-        // 2. Conversão FFmpeg (Strict PTT Settings)
+        // 2. Conversão FFmpeg (Strict PTT Settings + timeout de 45s anti-hang)
         await new Promise((resolve, reject) => {
-            ffmpeg(inputPath)
+            let settled = false;
+            const cmd = ffmpeg(inputPath)
                 .toFormat('ogg')
                 .audioCodec('libopus')
                 .audioBitrate('64k') // Bitrate fixo ideal para voz
@@ -51,16 +54,43 @@ export const convertAudioToOpus = async (url) => {
                     '-map_metadata -1', // Remove metadados que atrapalham o WA
                     '-application voip' // Otimiza compressão para voz
                 ])
-                .on('end', resolve)
-                .on('error', reject)
-                .save(outputPath);
+                .on('end', () => {
+                    if (settled) return;
+                    settled = true;
+                    clearTimeout(timer);
+                    resolve();
+                })
+                .on('error', (err) => {
+                    if (settled) return;
+                    settled = true;
+                    clearTimeout(timer);
+                    reject(err);
+                });
+
+            const timer = setTimeout(() => {
+                if (settled) return;
+                settled = true;
+                try { cmd.kill('SIGKILL'); } catch {}
+                reject(new Error('FFmpeg timeout após 45s'));
+            }, FFMPEG_TIMEOUT_MS);
+
+            cmd.save(outputPath);
         });
 
-        // 3. Extrair Duração Real (Metadado Crítico para Waveform)
-        const duration = await new Promise((resolve, reject) => {
+        // 3. Extrair Duração Real (Metadado Crítico para Waveform + timeout 10s)
+        const duration = await new Promise((resolve) => {
+            let settled = false;
+            const timer = setTimeout(() => {
+                if (settled) return;
+                settled = true;
+                resolve(0);
+            }, FFPROBE_TIMEOUT_MS);
+
             ffmpeg.ffprobe(outputPath, (err, metadata) => {
+                if (settled) return;
+                settled = true;
+                clearTimeout(timer);
                 if (err || !metadata || !metadata.format || !metadata.format.duration) {
-                    // Fallback: Se ffprobe falhar, assume 10s (melhor que 0)
                     resolve(0);
                 } else {
                     resolve(Math.ceil(metadata.format.duration));
@@ -71,20 +101,18 @@ export const convertAudioToOpus = async (url) => {
         const audioBuffer = await readFile(outputPath);
 
         // Fallback de duração se o ffprobe retornou 0 (baseado em bitrate 64k)
-        // Tamanho (bytes) * 8 / 64000 = segundos aproximados
         const finalDuration = duration > 0 ? duration : Math.ceil((audioBuffer.length * 8) / 64000);
 
         // 4. Gerar Waveform (Padrão WhatsApp: 64 samples)
         const waveform = generateFakeWaveform();
 
-        cleanup(inputPath, outputPath);
-
         return { buffer: audioBuffer, waveform, duration: finalDuration };
 
     } catch (err) {
         console.error('[CONVERTER] Erro:', err.message);
-        cleanup(inputPath, outputPath);
         throw err;
+    } finally {
+        await cleanup(inputPath, outputPath);
     }
 };
 

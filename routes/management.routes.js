@@ -22,6 +22,34 @@ const router = express.Router();
 
 router.use(requireAuth);
 
+// Middleware de autorização para operações administrativas da empresa
+const requireAdminRole = (req, res, next) => {
+    if (!['owner', 'admin'].includes(req.user?.role)) {
+        return res.status(403).json({ error: "Acesso negado. Apenas administradores podem executar esta operação." });
+    }
+    next();
+};
+
+// Rate limit por empresa para endpoints de IA (protege cota global/BYOK contra abuso)
+const aiRateBuckets = new Map();
+const AI_RATE_WINDOW_MS = 60_000;
+const AI_RATE_MAX_PER_MIN = 30;
+const aiCompanyRateLimit = (req, res, next) => {
+    const companyId = req.user?.companyId || req.ip;
+    const now = Date.now();
+    const bucket = aiRateBuckets.get(companyId);
+    if (!bucket || now > bucket.resetAt) {
+        if (aiRateBuckets.size > 2000) aiRateBuckets.clear();
+        aiRateBuckets.set(companyId, { count: 1, resetAt: now + AI_RATE_WINDOW_MS });
+        return next();
+    }
+    if (bucket.count >= AI_RATE_MAX_PER_MIN) {
+        return res.status(429).json({ error: "Limite de requisições de IA atingido (30/min por empresa). Aguarde alguns segundos." });
+    }
+    bucket.count += 1;
+    return next();
+};
+
 // =============================================================================
 // 🧠 CONTROLE EM TEMPO REAL DA PISTA 1 (IA / REDIS) — Não exige sessionId
 // =============================================================================
@@ -118,7 +146,7 @@ const aiModeSchema = z.object({
     listening_mode: z.enum(['open', 'whitelist_only'])
 });
 
-router.post("/ai/mode", async (req, res) => {
+router.post("/ai/mode", requireAdminRole, async (req, res) => {
     try {
         const parsed = aiModeSchema.safeParse(req.body);
         if (!parsed.success) {
@@ -226,7 +254,7 @@ const generateWithFallback = async (ai, primaryModel, params) => {
     }
 };
 
-router.post("/ai/simulate", async (req, res) => {
+router.post("/ai/simulate", aiCompanyRateLimit, async (req, res) => {
     try {
         const { history = [], systemInstruction = '', knowledgeBase = '' } = req.body || {};
         const { ai, model } = await resolveCompanyGemini(req.user.companyId);
@@ -263,7 +291,7 @@ router.post("/ai/simulate", async (req, res) => {
     }
 });
 
-router.post("/ai/smart-reply", async (req, res) => {
+router.post("/ai/smart-reply", aiCompanyRateLimit, async (req, res) => {
     try {
         const { history = '', tone = 'professional' } = req.body || {};
         const { ai, model } = await resolveCompanyGemini(req.user.companyId, 'gemini-3.5-flash-lite');
@@ -281,7 +309,7 @@ router.post("/ai/smart-reply", async (req, res) => {
     }
 });
 
-router.post("/ai/prompt-helper", async (req, res) => {
+router.post("/ai/prompt-helper", aiCompanyRateLimit, async (req, res) => {
     try {
         const { mode, currentPrompt, inputs } = req.body || {};
         const { ai, model } = await resolveCompanyGemini(req.user.companyId);
@@ -302,7 +330,7 @@ router.post("/ai/prompt-helper", async (req, res) => {
 });
 
 // 📄 [RAG REAL] Extrai texto real de documentos (.txt/.md/.csv/.json/.pdf/.docx) para a Base de Conhecimento dos Agentes
-router.post("/ai/extract-file", async (req, res) => {
+router.post("/ai/extract-file", aiCompanyRateLimit, async (req, res) => {
     try {
         const companyId = req.user.companyId;
         const { url, fileName, mimeType } = req.body || {};
@@ -336,7 +364,19 @@ router.post("/ai/extract-file", async (req, res) => {
             return res.json({ text, method: 'utf8' });
         }
 
-        // 2. PDF / DOCX / Imagens de tabela -> usa Gemini BYOK da empresa para extração fiel do conteúdo
+        // 1.5. Arquivos Word (.docx) -> extração nativa via mammoth (Gemini não aceita DOCX inlineData)
+        if (
+            lowerName.endsWith('.docx') ||
+            lowerMime.includes('wordprocessingml.document')
+        ) {
+            const mammothMod = await import("mammoth");
+            const mammoth = mammothMod.default || mammothMod;
+            const extracted = await mammoth.extractRawText({ buffer: buf });
+            const text = String(extracted?.value || '').replace(/\u0000/g, '').trim().slice(0, 15000);
+            return res.json({ text, method: 'mammoth' });
+        }
+
+        // 2. PDF / Imagens de tabela -> usa Gemini BYOK da empresa para extração fiel do conteúdo
         const { data: company } = await supabase
             .from('companies')
             .select('ai_config')
@@ -390,13 +430,7 @@ router.post("/community/create", requireSessionTenant, createCommunity);
 // Catálogo
 router.post("/catalog/sync", requireSessionTenant, syncCatalog);
 
-// Testes de Stress e IA (Apenas Donos/Admins)
-const requireAdminRole = (req, res, next) => {
-    if (!['owner', 'admin'].includes(req.user?.role)) {
-        return res.status(403).json({ error: "Acesso negado. Apenas administradores podem executar testes de estresse." });
-    }
-    next();
-};
+// Testes de Stress e IA (Apenas Donos/Admins — requireAdminRole declarado no topo)
 router.post("/stress/campaign", requireSessionTenant, requireAdminRole, triggerStressTest);
 router.post("/stress/ai", requireSessionTenant, requireAdminRole, triggerAITest);
 

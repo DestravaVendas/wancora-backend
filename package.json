@@ -23,8 +23,6 @@
   "description": "Microsserviço de Automação WhatsApp e API - Versão Gaming Mode",
   "dependencies": {
     "@google/genai": "^1.48.0",
-    "@sentry/node": "^8.47.0",
-    "@sentry/profiling-node": "^8.47.0",
     "@supabase/supabase-js": "^2.47.10",
     "baileys": "^7.0.0",
     "axios": "^1.7.9",

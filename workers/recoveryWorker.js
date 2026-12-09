@@ -20,6 +20,7 @@ import { enqueueAIAfterDebounce } from '../services/scheduler/aiQueue.js';
 import { detectAutomatedOrBotMessage } from '../services/scheduler/sentinel.js';
 import { aiStateStore } from '../services/ai/aiStateStore.js';
 import { leadTracker } from '../services/tracking/leadTracker.js';
+import { campaignOptoutService } from '../services/campaigns/campaignOptoutService.js';
 import getRedisClient from '../services/redisClient.js';
 
 const supabase = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_KEY, {
@@ -38,14 +39,46 @@ const SKIP_AI_ERRORS = new Set([
     'BOT_DETECTED',
     'NO_REPLY_DECISION',
     'HUMAN_PAUSED',
+    'OPTOUT_IGNORED',
+    'CAMPAIGN_STOPPED',
+    'INVALID_API_KEY',
     'FALHA_ATENDIMENTO_DEFINITIVA'
 ]);
 
 const FAILURE_TAG = 'FALHA_ATENDIMENTO';
 
-// Fallback em RAM caso Redis não esteja pronto
+// Fallback em RAM caso Redis não esteja pronto (com cap LRU anti-leak)
+const MAX_MEMORY_ATTEMPTS = 5000;
 const memoryAttempts = new Map();
 let isRunningGlobal = false;
+const runningSessions = new Set();
+
+const isAgentWithinBusinessHours = (agent) => {
+    const config = agent?.flow_config?.business_hours;
+    if (!config || config.enabled !== true) return true;
+    try {
+        const tz = config.timezone || 'America/Sao_Paulo';
+        const parts = new Intl.DateTimeFormat('en-US', {
+            timeZone: tz,
+            hour: 'numeric',
+            minute: 'numeric',
+            hour12: false
+        }).format(new Date()).split(':');
+        const h24 = parseInt(parts[0], 10) === 24 ? 0 : parseInt(parts[0], 10);
+        const currentMin = h24 * 60 + (parseInt(parts[1], 10) || 0);
+        const toMin = (s) => {
+            const [h, m] = String(s || '00:00').split(':').map(n => parseInt(n, 10) || 0);
+            return h * 60 + m;
+        };
+        const startMin = toMin(config.start || '08:00');
+        const endMin = toMin(config.end || '20:00');
+        return startMin <= endMin
+            ? (currentMin >= startMin && currentMin < endMin)
+            : (currentMin >= startMin || currentMin < endMin);
+    } catch {
+        return true;
+    }
+};
 
 const getAttemptCount = async (companyId, whatsappId) => {
     const key = `ai:recovery:msg:${companyId}:${whatsappId}`;
@@ -76,6 +109,10 @@ const incrementAttemptCount = async (companyId, whatsappId) => {
     }
     const prev = await getAttemptCount(companyId, whatsappId);
     const next = prev + 1;
+    if (memoryAttempts.size >= MAX_MEMORY_ATTEMPTS && !memoryAttempts.has(key)) {
+        const oldestKey = memoryAttempts.keys().next().value;
+        if (oldestKey) memoryAttempts.delete(oldestKey);
+    }
     memoryAttempts.set(key, { count: next, expiresAt: Date.now() + RECOVERY_TTL_SECONDS * 1000 });
     return next;
 };
@@ -143,22 +180,23 @@ const requeueMessage = async (msg) => {
 const markAsFailure = async (msg) => {
     try {
         const purePhone = msg.remote_jid.split('@')[0].replace(/\D/g, '');
+        const phoneVariants = new Set([purePhone]);
+        if (purePhone.startsWith('55') && purePhone.length === 13 && purePhone[4] === '9') {
+            phoneVariants.add(purePhone.slice(0, 4) + purePhone.slice(5));
+            phoneVariants.add(purePhone.slice(2));
+            phoneVariants.add(purePhone.slice(2, 4) + purePhone.slice(5));
+        } else if (purePhone.startsWith('55') && purePhone.length === 12) {
+            phoneVariants.add(purePhone.slice(0, 4) + '9' + purePhone.slice(4));
+            phoneVariants.add(purePhone.slice(2));
+            phoneVariants.add(purePhone.slice(2, 4) + '9' + purePhone.slice(4));
+        }
 
-        let { data: lead } = await supabase.from('leads')
+        const { data: lead } = await supabase.from('leads')
             .select('id, tags, name')
             .eq('company_id', msg.company_id)
-            .eq('phone', purePhone)
+            .in('phone', Array.from(phoneVariants))
+            .limit(1)
             .maybeSingle();
-
-        if (!lead && purePhone.startsWith('55') && purePhone.length > 10) {
-            const phoneWithoutDDI = purePhone.substring(2);
-            const { data: fallback } = await supabase.from('leads')
-                .select('id, tags, name')
-                .eq('company_id', msg.company_id)
-                .eq('phone', phoneWithoutDDI)
-                .maybeSingle();
-            lead = fallback;
-        }
 
         await supabase.from('messages')
             .update({ ai_processed: true, ai_error: 'FALHA_ATENDIMENTO_DEFINITIVA' })
@@ -200,14 +238,20 @@ const canonicalChatKey = (companyId, remoteJid) => {
  * normalizado por telefone BR (8/9 dígitos) para NUNCA re-disparar para quem já foi atendido.
  */
 export const runRecoveryCheck = async (sessionFilter = null) => {
-    if (!sessionFilter && isRunningGlobal) return;
-    if (!sessionFilter) isRunningGlobal = true;
+    const sessionLockKey = sessionFilter?.sessionId || null;
+    if (sessionLockKey) {
+        if (runningSessions.has(sessionLockKey)) return;
+        runningSessions.add(sessionLockKey);
+    } else {
+        if (isRunningGlobal) return;
+        isRunningGlobal = true;
+    }
 
     try {
         const now = Date.now();
         const windowStartIso = new Date(now - RECENT_CONVERSATION_WINDOW_MS).toISOString();
 
-        // Busca mensagens recentes (enviadas E recebidas) das últimas 3h para saber com 100%
+        // Busca mensagens recentes (enviadas E recebidas) das últimas 12h para saber com 100%
         // de precisão qual foi a ÚLTIMA mensagem real de cada conversa individual.
         let query = supabase
             .from('messages')
@@ -280,17 +324,18 @@ export const runRecoveryCheck = async (sessionFilter = null) => {
 
         if (latestByChat.size === 0) return;
 
-        // Busca unread_count sincronizado pelo Baileys em public.contacts para os chats candidatos
-        const candidateJids = Array.from(latestByChat.values())
-            .filter(m => m.from_me === false)
-            .map(m => m.remote_jid);
+        // Busca unread_count sincronizado pelo Baileys em public.contacts (com filtro multi-tenant de company_id)
+        const inboundLatest = Array.from(latestByChat.values()).filter(m => m.from_me === false);
+        const candidateJids = Array.from(new Set(inboundLatest.map(m => m.remote_jid)));
+        const candidateCompanyIds = Array.from(new Set(inboundLatest.map(m => m.company_id).filter(Boolean)));
 
         const unreadMap = new Map();
-        if (candidateJids.length > 0) {
+        if (candidateJids.length > 0 && candidateCompanyIds.length > 0) {
             const { data: contactRows } = await supabase
                 .from('contacts')
                 .select('company_id, jid, unread_count')
-                .in('jid', Array.from(new Set(candidateJids)));
+                .in('company_id', candidateCompanyIds)
+                .in('jid', candidateJids);
 
             if (contactRows) {
                 for (const c of contactRows) {
@@ -306,7 +351,7 @@ export const runRecoveryCheck = async (sessionFilter = null) => {
             // 1. Se a última mensagem da conversa é NOSSA (IA ou humano), não está no vácuo
             if (latest.from_me !== false) continue;
 
-            // 2. Ignora mensagens com menos de 90s (debounce em tempo real ainda pode estar rodando)
+            // 2. Ignora mensagens com menos de 60s (debounce em tempo real ainda pode estar rodando)
             const msgAgeMs = now - new Date(latest.created_at).getTime();
             if (msgAgeMs < MIN_UNANSWERED_AGE_MS) continue;
 
@@ -314,8 +359,6 @@ export const runRecoveryCheck = async (sessionFilter = null) => {
             if (latest.ai_error && SKIP_AI_ERRORS.has(latest.ai_error)) continue;
 
             // 4. 🛡️ VERIFICAÇÃO DIRETA DO ESTADO NO WHATSAPP (BAILEYS):
-            // Se já foi marcada como ai_processed=true sem erro E no WhatsApp (Baileys) está lida
-            // (unread_count === 0), significa que o chat já foi atendido/lido no WhatsApp — NÃO re-dispara!
             const unreadCount = unreadMap.get(chatKey) || 0;
             const isUnprocessed = latest.ai_processed === false || latest.ai_processed === null;
             const isRetryableError = latest.ai_error === 'RATE_LIMIT_429';
@@ -353,12 +396,30 @@ export const runRecoveryCheck = async (sessionFilter = null) => {
                 continue;
             }
 
-            // 7. Checa pausa humana em tempo real + configuração de escuta da empresa
-            const [pauseState, companyAICfg] = await Promise.all([
+            // 7. Checa pausa humana, opt-out ativo e configuração da empresa
+            const purePhone = String(msg.remote_jid || '').split('@')[0].replace(/\D/g, '');
+            const [pauseState, companyAICfg, activeOptout] = await Promise.all([
                 aiStateStore.isAIPaused(msg.company_id, msg.remote_jid),
-                aiStateStore.getCompanyAIConfig(msg.company_id)
+                aiStateStore.getCompanyAIConfig(msg.company_id),
+                purePhone ? campaignOptoutService.getActiveOptout(msg.company_id, purePhone).catch(() => null) : Promise.resolve(null)
             ]);
             if (pauseState.paused) continue;
+            if (activeOptout) {
+                await supabase.from('messages')
+                    .update({ ai_processed: true, ai_error: 'OPTOUT_IGNORED' })
+                    .eq('whatsapp_id', msg.whatsapp_id)
+                    .eq('company_id', msg.company_id);
+                continue;
+            }
+
+            // 7.1 Respeita horário comercial (business_hours) dos agentes da empresa SEM queimar tentativas!
+            const activeAgents = Array.isArray(companyAICfg?.agents) ? companyAICfg.agents : [];
+            if (activeAgents.length === 0) continue;
+            const compatibleAgents = activeAgents.filter(a => !Array.isArray(a.instance_ids) || a.instance_ids.length === 0 || !msg.session_id || a.instance_ids.includes(msg.session_id));
+            const agentsToCheck = compatibleAgents.length > 0 ? compatibleAgents : activeAgents;
+            if (!agentsToCheck.some(a => isAgentWithinBusinessHours(a))) {
+                continue; // Fora do expediente: aguarda próximo expediente sem marcar FALHA_ATENDIMENTO
+            }
 
             const listeningMode = companyAICfg?.aiConfig?.listening_mode || 'open';
             if (listeningMode === 'whitelist_only') {
@@ -368,7 +429,7 @@ export const runRecoveryCheck = async (sessionFilter = null) => {
                     const tracked = await leadTracker.resolveFast(msg.company_id, {
                         jid: !msg.remote_jid.includes('@lid') ? msg.remote_jid : null,
                         lid: msg.remote_jid.includes('@lid') ? msg.remote_jid : null,
-                        phone: !msg.remote_jid.includes('@lid') ? msg.remote_jid.split('@')[0].replace(/\D/g, '') : null,
+                        phone: !msg.remote_jid.includes('@lid') ? purePhone : null,
                         trackingCode: msg.tracking_code || null
                     });
                     if (tracked?.campaign_id || tracked?.agent_id) {
@@ -378,7 +439,7 @@ export const runRecoveryCheck = async (sessionFilter = null) => {
                 if (!isAuthorized) continue;
             }
 
-            // 8. Trava idempotente anti-loop (máx 2 tentativas por mensagem)
+            // 8. Trava idempotente anti-loop (máx 3 tentativas por mensagem)
             const attempts = await getAttemptCount(msg.company_id, msg.whatsapp_id);
             if (attempts >= MAX_RECOVERY_ATTEMPTS) {
                 await markAsFailure(msg);
@@ -397,7 +458,8 @@ export const runRecoveryCheck = async (sessionFilter = null) => {
     } catch (e) {
         Logger.error('watchdog', 'Erro geral no Recovery Watchdog', { error: e.message });
     } finally {
-        if (!sessionFilter) isRunningGlobal = false;
+        if (sessionLockKey) runningSessions.delete(sessionLockKey);
+        else isRunningGlobal = false;
     }
 };
 

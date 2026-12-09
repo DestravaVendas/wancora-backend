@@ -1,3 +1,7 @@
+import { aiStateStore } from '../services/ai/aiStateStore.js';
+import { leadTracker } from '../services/tracking/leadTracker.js';
+import { campaignOptoutService } from '../services/campaigns/campaignOptoutService.js';
+import getRedisClient from '../services/redisClient.js';
 import { createClient } from '@supabase/supabase-js';
 import {
     CampaignFlowCreateSchema,
@@ -28,7 +32,7 @@ export const listFlows = async (req, res) => {
         const companyId = req.user?.companyId || req.companyId;
         const { data, error } = await supabase
             .from('campaign_flows')
-            .select('id, name, description, objective, status, version, nodes, session_id, anti_ban_config, orchestrator_enabled, recurrence_config, next_run_at, last_run_at, metrics, last_audited_at, created_at, updated_at')
+            .select('id, name, description, objective, status, ai_active, stopped_at, version, nodes, session_id, anti_ban_config, orchestrator_enabled, ai_materials, optout_config, recurrence_config, next_run_at, last_run_at, metrics, last_audited_at, created_at, updated_at')
             .eq('company_id', companyId)
             .neq('status', 'archived')
             .order('updated_at', { ascending: false });
@@ -90,6 +94,17 @@ export const createFlow = async (req, res) => {
         }
 
         const payload = parsed.data;
+        if (payload.session_id) {
+            const { data: instCheck } = await supabase
+                .from('instances')
+                .select('id')
+                .eq('session_id', payload.session_id)
+                .eq('company_id', companyId)
+                .maybeSingle();
+            if (!instCheck) {
+                return res.status(403).json({ error: 'Instância WhatsApp não autorizada para esta organização.' });
+            }
+        }
         if (payload.status === 'active') {
             const check = validateFlowGraph(payload.nodes, payload.edges);
             if (!check.valid) {
@@ -150,6 +165,17 @@ export const updateFlow = async (req, res) => {
         if (fetchErr || !existing) return res.status(404).json({ error: 'Fluxo não encontrado.' });
 
         const { change_summary, skip_version_snapshot, ...updates } = parsed.data;
+        if (updates.session_id) {
+            const { data: instCheck } = await supabase
+                .from('instances')
+                .select('id')
+                .eq('session_id', updates.session_id)
+                .eq('company_id', companyId)
+                .maybeSingle();
+            if (!instCheck) {
+                return res.status(403).json({ error: 'Instância WhatsApp não autorizada para esta organização.' });
+            }
+        }
         const nextNodes = updates.nodes ?? existing.nodes;
         const nextEdges = updates.edges ?? existing.edges;
         const nextStatus = updates.status ?? existing.status;
@@ -201,6 +227,33 @@ export const deleteFlow = async (req, res) => {
     try {
         const companyId = req.user?.companyId || req.companyId;
         const { id } = req.params;
+
+        // Revoga imediatamente RAM + Redis + ponteiros flow:waiting:* antes de deletar
+        try {
+            const { leadTracker } = await import('../services/tracking/leadTracker.js');
+            const { aiStateStore } = await import('../services/ai/aiStateStore.js');
+            const getRedisClient = (await import('../services/redisClient.js')).default;
+            leadTracker.revokeCampaignFromRam(companyId, id);
+
+            const { data: activeRuns } = await supabase
+                .from('campaign_flow_runs')
+                .select('phone, contact_jid')
+                .eq('flow_id', id)
+                .eq('company_id', companyId)
+                .in('status', ['running', 'waiting_delay', 'waiting_reply']);
+
+            const redis = getRedisClient();
+            for (const r of (activeRuns || [])) {
+                const target = r.contact_jid || r.phone;
+                if (!target) continue;
+                const contactKey = aiStateStore.normalizeContactKey(target);
+                if (redis && redis.status === 'ready') {
+                    await redis.del(`flow:waiting:${companyId}:${contactKey}`).catch(() => {});
+                }
+                await aiStateStore.revokeLeadAuthorization(companyId, target).catch(() => {});
+            }
+        } catch {}
+
         const { error } = await supabase
             .from('campaign_flows')
             .delete()
@@ -220,7 +273,7 @@ export const setFlowStatus = async (req, res) => {
         const { id } = req.params;
         const { status } = req.body || {};
 
-        if (!['draft', 'active', 'paused', 'archived'].includes(status)) {
+        if (!['draft', 'active', 'paused', 'stopped', 'archived'].includes(status)) {
             return res.status(400).json({ error: 'Status inválido.' });
         }
 
@@ -240,17 +293,62 @@ export const setFlowStatus = async (req, res) => {
             }
         }
 
+        const isHardStop = status === 'stopped' || status === 'archived';
+        const nowIso = new Date().toISOString();
         const recMeta = extractFlowRecurrence(flow.nodes, status);
 
         const { data: updated, error } = await supabase
             .from('campaign_flows')
-            .update({ status, ...recMeta })
+            .update({
+                status,
+                ai_active: isHardStop ? false : true,
+                ...(isHardStop ? { stopped_at: nowIso } : { stopped_at: null }),
+                ...recMeta,
+                updated_at: nowIso
+            })
             .eq('id', id)
             .eq('company_id', companyId)
             .select()
             .single();
 
         if (error) throw error;
+
+        if (isHardStop) {
+            // Busca todos os runs do fluxo (ativos + completed) para revogar autorização da IA de todos os leads
+            const { data: allRuns } = await supabase
+                .from('campaign_flow_runs')
+                .select('id, phone')
+                .eq('flow_id', id)
+                .eq('company_id', companyId)
+                .limit(5000);
+
+            await supabase
+                .from('campaign_flow_runs')
+                .update({ status: 'stopped', completed_at: nowIso, updated_at: nowIso })
+                .eq('flow_id', id)
+                .eq('company_id', companyId)
+                .in('status', ['running', 'waiting_delay', 'waiting_reply']);
+
+            leadTracker.revokeCampaignFromRam(companyId, id);
+            const runPhones = Array.from(new Set((allRuns || []).map(r => r.phone).filter(Boolean)));
+            const redis = getRedisClient();
+            for (let i = 0; i < runPhones.length; i += 25) {
+                await Promise.all(
+                    runPhones.slice(i, i + 25).map(async p => {
+                        await aiStateStore.revokeLeadAuthorization(companyId, p).catch(() => {});
+                        if (redis && redis.status === 'ready') {
+                            const digits = String(p).replace(/\D/g, '');
+                            if (digits) {
+                                await redis.del(`flow:waiting:${companyId}:${digits}`).catch(() => {});
+                                await redis.del(`flow:waiting:${companyId}:${digits}@s.whatsapp.net`).catch(() => {});
+                            }
+                        }
+                    })
+                );
+            }
+            console.log(`🛑 [FLOW STOP] Fluxo ${id} encerrado definitivamente (ai_active=false, ${runPhones.length} leads revogados).`);
+        }
+
         res.json({ flow: updated });
     } catch (e) {
         res.status(500).json({ error: e.message });
@@ -377,13 +475,25 @@ export const enrollLeads = async (req, res) => {
         const { data: rawLeads, error } = await query.limit(1000);
         if (error) throw error;
 
-        // Exclui OPT_OUT / DESCARTADO_IA e deduplica por telefone canônico BR (nunca duplica lead)
+        // Exclui OPT_OUT / DESCARTADO_IA + campaign_optouts e deduplica por telefone canônico BR
+        const { data: optRows } = await supabase
+            .from('campaign_optouts')
+            .select('phone, flow_id')
+            .eq('company_id', companyId)
+            .eq('status', 'opted_out');
+        const optedOutSet = new Set();
+        for (const o of (optRows || [])) {
+            if (o.flow_id && o.flow_id !== flow.id) continue;
+            for (const v of campaignOptoutService.normalizePhoneVariants(o.phone)) optedOutSet.add(v);
+        }
+
         const seenCanon = new Set();
         const leads = (rawLeads || []).filter((l) => {
             const tags = Array.isArray(l.tags) ? l.tags : [];
             if (tags.includes('OPT_OUT') || tags.includes('DESCARTADO_IA')) return false;
             const digits = String(l.phone || '').replace(/\D/g, '');
             if (digits.length < 10) return false;
+            if (optedOutSet.has(digits)) return false;
             const canon = (digits.startsWith('55') && digits.length === 13 && digits[4] === '9')
                 ? digits.slice(0, 4) + digits.slice(5)
                 : digits;
@@ -401,10 +511,15 @@ export const enrollLeads = async (req, res) => {
             return res.json({ dry_run: true, eligible_leads: leads.length, simulation: sim });
         }
 
-        // Garante que o fluxo esteja ativo antes de enfileirar
-        if (flow.status !== 'active') {
-            await supabase.from('campaign_flows').update({ status: 'active' }).eq('id', flow.id).eq('company_id', companyId);
+        // Garante que o fluxo esteja ativo e com IA ligada antes de enfileirar
+        if (flow.status !== 'active' || flow.ai_active === false) {
+            await supabase
+                .from('campaign_flows')
+                .update({ status: 'active', ai_active: true, stopped_at: null })
+                .eq('id', flow.id)
+                .eq('company_id', companyId);
             flow.status = 'active';
+            flow.ai_active = true;
         }
 
         let enrolled = 0;

@@ -6,9 +6,12 @@ import mime from 'mime-types';
 import pino from 'pino';
 import sharp from 'sharp'; 
 import axios from 'axios';
+import crypto from 'crypto';
 
 
-const supabase = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_KEY);
+const supabase = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_KEY, {
+    auth: { persistSession: false }
+});
 const logger = pino({ level: 'silent' });
 
 export const handleMediaUpload = async (rawMsg, companyId, sock = null) => {
@@ -78,12 +81,13 @@ export const handleMediaUpload = async (rawMsg, companyId, sock = null) => {
         }
 
         let ext = mime.extension(mimeType) || 'bin';
-        // Normalização de extensões
-        if (mimeType === 'audio/mp4' || mimeType.includes('audio')) ext = 'm4a';
+        // Normalização de extensões (preserva .mp3/.wav/.ogg; .m4a apenas para audio/mp4 ou audio/aac)
+        const baseMime = mimeType.split(';')[0].trim().toLowerCase();
+        if (baseMime === 'audio/mp4' || baseMime === 'audio/aac' || baseMime === 'audio/x-m4a') ext = 'm4a';
         if (mimeType.includes('opus')) ext = 'ogg';
-        if (mimeType === 'image/jpeg') ext = 'jpg';
+        if (baseMime === 'image/jpeg') ext = 'jpg';
 
-        const fileName = `${Date.now()}_${Math.random().toString(36).substring(7)}.${ext}`;
+        const fileName = `${Date.now()}_${crypto.randomBytes(6).toString('hex')}.${ext}`;
         const filePath = companyId ? `${companyId}/${fileName}` : fileName;
 
         // Upload Direto Streaming POST (Bypass Buffer RAM)
@@ -93,13 +97,17 @@ export const handleMediaUpload = async (rawMsg, companyId, sock = null) => {
             await axios.post(uploadUrl, uploadStream, {
                 headers: {
                     'Authorization': `Bearer ${process.env.SUPABASE_KEY}`,
-                    'Content-Type': mimeType
+                    'Content-Type': baseMime
                 },
                 maxContentLength: Infinity,
                 maxBodyLength: Infinity,
                 timeout: 60000 // Segura o Stream por 60s
             });
         } catch (axiosError) {
+            try { mediaStream?.destroy?.(); } catch {}
+            if (uploadStream !== mediaStream) {
+                try { uploadStream?.destroy?.(); } catch {}
+            }
             if (!axiosError.message.includes('Duplicate')) {
                  console.error("[MEDIA] Erro Axios Stream Upload:", axiosError.message);
             }

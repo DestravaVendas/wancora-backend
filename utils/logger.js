@@ -7,8 +7,18 @@ const supabase = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_KEY
     auth: { persistSession: false }
 });
 
-// Sanitização robusta contra referências circulares (JSON.stringify falha com elas)
+const SENSITIVE_KEY_RX = /(pass(word)?|token|secret|api[-_]?key|authorization|cookie|private[-_]?key|credential|jwt|bearer)/i;
+
+const redactSecretString = (str) => {
+    const masked = String(str)
+        .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [REDACTED]')
+        .replace(/\bAIza[0-9A-Za-z_-]{20,}/g, '[REDACTED_GEMINI_KEY]');
+    return masked.length > 5000 ? masked.substring(0, 5000) + '...[TRUNCATED]' : masked;
+};
+
+// Sanitização robusta contra referências circulares e vazamento de segredos
 const safeSanitize = (obj, seen = new WeakSet()) => {
+    if (typeof obj === 'string') return redactSecretString(obj);
     if (!obj || typeof obj !== 'object') return obj;
     
     if (seen.has(obj)) return '[Circular Reference]';
@@ -17,23 +27,25 @@ const safeSanitize = (obj, seen = new WeakSet()) => {
     if (obj instanceof Error) {
         return {
             name: obj.name,
-            message: obj.message,
-            stack: typeof obj.stack === 'string' ? obj.stack.substring(0, 3000) : undefined
+            message: redactSecretString(obj.message || ''),
+            stack: typeof obj.stack === 'string' ? redactSecretString(obj.stack).substring(0, 3000) : undefined
         };
     }
 
     if (Array.isArray(obj)) {
-        return obj.map(item => safeSanitize(item, seen));
+        return obj.slice(0, 50).map(item => safeSanitize(item, seen));
     }
 
     const cleanObj = {};
     for (const key in obj) {
         if (Object.prototype.hasOwnProperty.call(obj, key)) {
+            if (SENSITIVE_KEY_RX.test(key)) {
+                cleanObj[key] = '[REDACTED]';
+                continue;
+            }
             const value = obj[key];
-            
-            // Trunca strings gigantes para economizar banco e rede
-            if (typeof value === 'string' && value.length > 5000) {
-                cleanObj[key] = value.substring(0, 5000) + '...[TRUNCATED]';
+            if (typeof value === 'string') {
+                cleanObj[key] = redactSecretString(value);
             } else {
                 cleanObj[key] = safeSanitize(value, seen);
             }
@@ -82,11 +94,12 @@ const LoggerInstance = {
             // Prepara payload seguro
             const safeMetadata = safeSanitize(metadata);
 
-            // Gravação com await para evitar UnhandledPromiseRejection no Node 22 e manter mutex real
+            // Gravação com await para evitar UnhandledPromiseRejection no Node 22
+            const safeMsg = redactSecretString(String(message ?? '')).substring(0, 1000);
             const { error } = await supabase.from('system_logs').insert({
                 level: dbLevel,
                 source,
-                message: (message || '').substring(0, 1000),
+                message: safeMsg,
                 metadata: safeMetadata,
                 company_id: companyId,
                 created_at: new Date()

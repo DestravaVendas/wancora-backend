@@ -3,7 +3,7 @@
  * Protege variáveis {{...}} e suporta spintax aninhado, ex: {Oi {amigo|parceiro}|Olá}.
  */
 export const resolveSpintax = (input) => {
-    let text = String(input || '');
+    let text = String(input ?? '');
     if (!text.includes('{') || !text.includes('|')) return text;
 
     const placeholders = [];

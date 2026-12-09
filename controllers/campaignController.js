@@ -6,6 +6,9 @@ import { campaignQueue } from "../workers/campaignQueue.js";
 import { sendMessage } from "../services/baileys/sender.js";
 import { getSessionId } from "./whatsappController.js";
 import { aiStateStore } from "../services/ai/aiStateStore.js";
+import { leadTracker } from "../services/tracking/leadTracker.js";
+import { campaignOptoutService } from "../services/campaigns/campaignOptoutService.js";
+import { reanalyzeCampaignConversations } from "../services/campaigns/campaignReanalyzeService.js";
 import { formatTinyInstruction } from "../utils/tinyFont.js";
 
 const supabase = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_KEY, {
@@ -100,14 +103,18 @@ export const createCampaign = async (req, res) => {
         followupAgentId = null,
         aiWindowDays = 7,
         cadenceConfig = null,
-        recurrenceConfig = null
+        recurrenceConfig = null,
+        sequenceBlocks = [],
+        aiMaterials = [],
+        optoutConfig = null
     } = req.body || {};
 
     if (!companyId || !String(name || '').trim()) {
         return res.status(400).json({ error: "Nome da campanha é obrigatório." });
     }
-    if (!String(message || '').trim() && !media?.url) {
-        return res.status(400).json({ error: "Informe uma mensagem ou anexe uma mídia." });
+    const hasSeqBlocks = Array.isArray(sequenceBlocks) && sequenceBlocks.some(b => b && (String(b.text || b.content || '').trim() || b.url));
+    if (!String(message || '').trim() && !media?.url && !hasSeqBlocks) {
+        return res.status(400).json({ error: "Informe uma mensagem, anexe uma mídia ou adicione blocos na sequência." });
     }
 
     const hasTags = Array.isArray(selectedTags) && selectedTags.length > 0;
@@ -393,15 +400,68 @@ export const createCampaign = async (req, res) => {
                 enabled: true,
                 nudge_policy: cadenceConfig.nudge_policy === 'single' ? 'single' : 'disable',
                 steps: cadenceConfig.steps
-                    .filter(s => s && String(s.message || '').trim().length > 0)
+                    .filter(s => s && (String(s.message || '').trim().length > 0 || (Array.isArray(s.blocks) && s.blocks.length > 0)))
                     .map((s, idx) => ({
                         day_offset: Math.max(1, Number(s.day_offset) || ((idx + 1) * 2)),
                         label: String(s.label || `Dia ${Number(s.day_offset) || ((idx + 1) * 2)}`).slice(0, 80),
-                        message: String(s.message || '').trim()
+                        message: String(s.message || '').trim(),
+                        blocks: Array.isArray(s.blocks) ? s.blocks.slice(0, 10) : []
                     }))
                     .sort((a, b) => a.day_offset - b.day_offset)
             }
             : { enabled: false, nudge_policy: 'disable', steps: [] };
+
+        const normalizedSequenceBlocks = Array.isArray(sequenceBlocks)
+            ? sequenceBlocks
+                .filter(b => b && (String(b.text || b.caption || b.content || '').trim() || b.url))
+                .slice(0, 12)
+                .map((b, idx) => ({
+                    id: String(b.id || `seq_${idx + 1}`),
+                    type: String(b.type || 'text'),
+                    text: String(b.text || b.caption || b.content || ''),
+                    url: b.url ? String(b.url) : '',
+                    fileName: b.fileName ? String(b.fileName) : '',
+                    mimetype: b.mimetype ? String(b.mimetype) : '',
+                    instruction: String(b.instruction || '').replace(/\r?\n/g, ' ').trim().slice(0, 55),
+                    simulateRecordingSeconds: Number(b.simulateRecordingSeconds) || 5
+                }))
+            : [];
+
+        const normalizedAiMaterials = Array.isArray(aiMaterials)
+            ? aiMaterials
+                .filter(m => m && (m.url || String(m.text || m.caption || '').trim()))
+                .slice(0, 20)
+                .map((m, idx) => ({
+                    id: String(m.id || `mat_${idx + 1}`),
+                    title: String(m.title || `Material ${idx + 1}`).trim().slice(0, 100),
+                    trigger_hint: String(m.trigger_hint || '').trim().slice(0, 250),
+                    type: String(m.type || (m.url ? 'document' : 'text')),
+                    url: m.url ? String(m.url) : '',
+                    fileName: m.fileName ? String(m.fileName) : '',
+                    mimetype: m.mimetype ? String(m.mimetype) : '',
+                    instruction: String(m.instruction || '').replace(/\r?\n/g, ' ').trim().slice(0, 55),
+                    caption: String(m.caption || m.text || '').trim().slice(0, 800)
+                }))
+            : [];
+
+        const normalizedOptoutConfig = {
+            enabled: optoutConfig?.enabled !== false,
+            allow_other_campaigns: Boolean(optoutConfig?.allow_other_campaigns),
+            farewell_instruction: String(optoutConfig?.farewell_instruction || '').trim().slice(0, 500),
+            send_farewell_material: Boolean(optoutConfig?.send_farewell_material),
+            farewell_material: optoutConfig?.farewell_material && (optoutConfig.farewell_material.url || optoutConfig.farewell_material.text || optoutConfig.farewell_material.caption)
+                ? {
+                    type: String(optoutConfig.farewell_material.type || (optoutConfig.farewell_material.url ? 'link' : 'text')),
+                    title: String(optoutConfig.farewell_material.title || 'Material').slice(0, 100),
+                    url: optoutConfig.farewell_material.url ? String(optoutConfig.farewell_material.url) : '',
+                    fileName: optoutConfig.farewell_material.fileName ? String(optoutConfig.farewell_material.fileName) : '',
+                    mimetype: optoutConfig.farewell_material.mimetype ? String(optoutConfig.farewell_material.mimetype) : '',
+                    instruction: String(optoutConfig.farewell_material.instruction || '').replace(/\r?\n/g, ' ').trim().slice(0, 55),
+                    caption: String(optoutConfig.farewell_material.caption || optoutConfig.farewell_material.text || '').trim().slice(0, 600),
+                    text: String(optoutConfig.farewell_material.text || optoutConfig.farewell_material.caption || '').trim().slice(0, 600)
+                }
+                : null
+        };
 
         // Normaliza Recorrência Programada (mensal, semanal, intervalo, datas personalizadas)
         const normalizedRecurrence = recurrenceConfig?.enabled
@@ -450,7 +510,11 @@ export const createCampaign = async (req, res) => {
                 scheduled_at: scheduledDate,
                 enable_ai_followup: safeAiFollowup,
                 followup_agent_id: safeAgentId,
-                ai_window_days: safeWindowDays
+                ai_window_days: safeWindowDays,
+                ai_active: true,
+                sequence_blocks: normalizedSequenceBlocks,
+                ai_materials: normalizedAiMaterials,
+                optout_config: normalizedOptoutConfig
             })
             .select()
             .single();
@@ -546,12 +610,13 @@ export const createCampaign = async (req, res) => {
 // =============================================================================
 export const sendCampaignTest = async (req, res) => {
     const companyId = req.user.companyId;
-    const { phone, name = 'Teste', message, media = null, variables = {}, aiPersonalization = null, sessionId: reqSessionId = null } = req.body || {};
+    const { phone, name = 'Teste', message, media = null, sequenceBlocks = [], variables = {}, aiPersonalization = null, sessionId: reqSessionId = null } = req.body || {};
 
     const cleanPhone = normalizePhone(phone);
     if (!cleanPhone) return res.status(400).json({ error: "Informe um número de WhatsApp válido (com DDD)." });
-    if (!String(message || '').trim() && !media?.url) {
-        return res.status(400).json({ error: "Informe uma mensagem ou mídia para testar." });
+    const hasSeqBlocks = Array.isArray(sequenceBlocks) && sequenceBlocks.some(b => b && (String(b.text || b.content || '').trim() || b.url));
+    if (!String(message || '').trim() && !media?.url && !hasSeqBlocks) {
+        return res.status(400).json({ error: "Informe uma mensagem, mídia ou bloco de sequência para testar." });
     }
 
     try {
@@ -599,7 +664,7 @@ export const sendCampaignTest = async (req, res) => {
                     timingConfig: { min_delay_seconds: 1, max_delay_seconds: 2, override_typing_time: 1000 }
                 });
             }
-        } else {
+        } else if (finalMessage) {
             await sendMessage({
                 sessionId,
                 companyId,
@@ -608,6 +673,18 @@ export const sendCampaignTest = async (req, res) => {
                 content: finalMessage,
                 origin: 'campaign',
                 timingConfig: { min_delay_seconds: 1, max_delay_seconds: 2, override_typing_time: 1000 }
+            });
+        }
+
+        if (hasSeqBlocks) {
+            await campaignOptoutService.sendCampaignSequenceBlocks({
+                sessionId,
+                companyId,
+                to: cleanPhone,
+                blocks: sequenceBlocks,
+                renderTextFn: (raw) => renderCampaignMessage(raw, { name, phone: cleanPhone, variables }),
+                origin: 'campaign',
+                skipPresence: true
             });
         }
 
@@ -657,23 +734,139 @@ export const updateCampaignStatus = async (req, res) => {
     const { id } = req.params;
     const { status } = req.body || {};
 
-    if (!['processing', 'paused', 'cancelled'].includes(status)) {
-        return res.status(400).json({ error: "Status inválido. Use processing, paused ou cancelled." });
+    if (!['processing', 'paused', 'cancelled', 'stopped'].includes(status)) {
+        return res.status(400).json({ error: "Status inválido. Use processing, paused, stopped ou cancelled." });
     }
 
     try {
+        const isHardStop = status === 'stopped' || status === 'cancelled';
+        const nowIso = new Date().toISOString();
+
+        const updatePayload = {
+            status,
+            ai_active: isHardStop ? false : true,
+            ...(isHardStop ? { stopped_at: nowIso, next_run_at: null } : { stopped_at: null }),
+            updated_at: nowIso
+        };
+
         const { data, error } = await supabase
             .from('campaigns')
-            .update({ status, updated_at: new Date() })
+            .update(updatePayload)
             .eq('id', id)
             .eq('company_id', companyId)
             .select()
             .single();
 
         if (error || !data) return res.status(404).json({ error: "Campanha não encontrada." });
+
+        // Se o usuário clicou em STOP (Encerrar definitivamente):
+        // 1. Encerra todas as cadências ativas desta campanha
+        // 2. Revoga autorização da IA para TODOS os leads desta campanha (RAM + Redis + Supabase)
+        if (isHardStop) {
+            await supabase
+                .from('campaign_cadence_enrollments')
+                .update({ status: 'cancelled', next_send_at: null, updated_at: nowIso })
+                .eq('campaign_id', id)
+                .eq('company_id', companyId)
+                .eq('status', 'active');
+
+            const { data: campLeads } = await supabase
+                .from('campaign_leads')
+                .select('phone, leads(phone)')
+                .eq('campaign_id', id)
+                .limit(5000);
+
+            const phones = new Set();
+            for (const row of campLeads || []) {
+                const ld = Array.isArray(row.leads) ? row.leads[0] : row.leads;
+                const p = normalizePhone(ld?.phone || row.phone);
+                if (p) phones.add(p);
+            }
+
+            leadTracker.revokeCampaignFromRam(companyId, id);
+
+            // Revoga em lotes assíncronos sem travar a resposta HTTP
+            const phoneList = Array.from(phones);
+            for (let i = 0; i < phoneList.length; i += 25) {
+                await Promise.all(
+                    phoneList.slice(i, i + 25).map(p => aiStateStore.revokeLeadAuthorization(companyId, p).catch(() => {}))
+                );
+            }
+
+            console.log(`🛑 [CAMPAIGN STOP] Campanha ${id} encerrada definitivamente (ai_active=false, ${phoneList.length} leads revogados).`);
+        } else {
+            console.log(`🟢 [CAMPAIGN STATUS] Campanha ${id} -> ${status} (ai_active=true — IA continua respondendo todos os leads).`);
+        }
+
         return res.json({ success: true, campaign: data });
     } catch (error) {
         return res.status(500).json({ error: error.message || "Falha ao atualizar status." });
+    }
+};
+
+export const getCampaignOptouts = async (req, res) => {
+    const companyId = req.user.companyId;
+    const { id } = req.params;
+    try {
+        let query = supabase
+            .from('campaign_optouts')
+            .select('*')
+            .eq('company_id', companyId)
+            .order('opted_out_at', { ascending: false })
+            .limit(200);
+
+        if (id && id !== 'all') {
+            query = query.or(`campaign_id.eq.${id},flow_id.eq.${id},and(campaign_id.is.null,flow_id.is.null)`);
+        }
+
+        const { data, error } = await query;
+        if (error) throw error;
+        return res.json({ success: true, optouts: data || [] });
+    } catch (error) {
+        return res.status(500).json({ error: error.message || "Falha ao listar cancelados." });
+    }
+};
+
+export const addCampaignOptout = async (req, res) => {
+    const companyId = req.user.companyId;
+    const { id } = req.params;
+    const { phone, leadName = null, reason = 'manual' } = req.body || {};
+    const cleanPhone = normalizePhone(phone);
+    if (!cleanPhone) return res.status(400).json({ error: "Telefone inválido." });
+
+    try {
+        const result = await campaignOptoutService.markLeadOptedOut({
+            companyId,
+            campaignId: id && id !== 'all' ? id : null,
+            phone: cleanPhone,
+            leadName,
+            reason
+        });
+        return res.json({ success: true, ...result });
+    } catch (error) {
+        return res.status(500).json({ error: error.message || "Falha ao adicionar à lista de cancelados." });
+    }
+};
+
+export const reactivateCampaignOptout = async (req, res) => {
+    const companyId = req.user.companyId;
+    const { optoutId } = req.params;
+    try {
+        const { data, error } = await supabase
+            .from('campaign_optouts')
+            .update({
+                status: 'reactivated',
+                reactivated_at: new Date().toISOString(),
+                updated_at: new Date().toISOString()
+            })
+            .eq('id', optoutId)
+            .eq('company_id', companyId)
+            .select()
+            .single();
+        if (error) throw error;
+        return res.json({ success: true, optout: data });
+    } catch (error) {
+        return res.status(500).json({ error: error.message || "Falha ao reativar lead." });
     }
 };
 
@@ -735,6 +928,24 @@ export const deleteCampaign = async (req, res) => {
 
         if (!existing) return res.status(404).json({ error: "Campanha não encontrada." });
 
+        // Revoga RAM + Redis antes de excluir campaign_leads
+        const { data: campLeadsToRevoke } = await supabase
+            .from('campaign_leads')
+            .select('phone, leads(phone)')
+            .eq('campaign_id', id)
+            .limit(5000);
+        leadTracker.revokeCampaignFromRam(companyId, id);
+        const phonesToRevoke = new Set();
+        for (const r of (campLeadsToRevoke || [])) {
+            const ld = Array.isArray(r.leads) ? r.leads[0] : r.leads;
+            const p = normalizePhone(ld?.phone || r.phone);
+            if (p) phonesToRevoke.add(p);
+        }
+        const revokeList = Array.from(phonesToRevoke);
+        for (let i = 0; i < revokeList.length; i += 25) {
+            await Promise.all(revokeList.slice(i, i + 25).map(p => aiStateStore.revokeLeadAuthorization(companyId, p).catch(() => {})));
+        }
+
         await supabase.from('campaign_cadence_enrollments').delete().eq('campaign_id', id).catch?.(() => {});
         await supabase.from('campaign_leads').delete().eq('campaign_id', id);
         const { error } = await supabase
@@ -794,16 +1005,34 @@ export const retryCampaign = async (req, res) => {
         const { data: rows, error: lErr } = await leadsQuery;
         if (lErr) throw lErr;
 
-        const eligible = (rows || []).filter(r => r?.leads?.phone || r?.phone);
+        const { data: optRows } = await supabase
+            .from('campaign_optouts')
+            .select('phone, campaign_id, flow_id')
+            .eq('company_id', companyId)
+            .eq('status', 'opted_out');
+        const optedOutSet = new Set();
+        for (const o of (optRows || [])) {
+            const isGlobal = !o.campaign_id && !o.flow_id;
+            if (!isGlobal && o.campaign_id !== id) continue;
+            for (const v of campaignOptoutService.normalizePhoneVariants(o.phone)) optedOutSet.add(v);
+        }
+
+        const eligible = (rows || []).filter(r => {
+            const leadObj = Array.isArray(r?.leads) ? r.leads[0] : r?.leads;
+            const p = normalizePhone(leadObj?.phone || r?.phone);
+            return p && !optedOutSet.has(p);
+        });
         if (eligible.length === 0) {
             return res.status(400).json({ error: "Nenhum destinatário pendente ou com falha encontrado para reenviar." });
         }
 
         const eligibleIds = eligible.map(r => r.id);
-        await supabase
-            .from('campaign_leads')
-            .update({ status: 'pending', error_log: null, sent_at: null })
-            .in('id', eligibleIds);
+        for (let i = 0; i < eligibleIds.length; i += 200) {
+            await supabase
+                .from('campaign_leads')
+                .update({ status: 'pending', error_log: null, sent_at: null })
+                .in('id', eligibleIds.slice(i, i + 200));
+        }
 
         const currentSent = onlyFailed ? Number(campaign.stats?.sent || 0) : 0;
         const totalLeads = onlyFailed ? (currentSent + eligible.length) : eligible.length;
@@ -828,6 +1057,8 @@ export const retryCampaign = async (req, res) => {
                 message_template: nextMessage,
                 warmup_config: nextCfg,
                 status: 'processing',
+                ai_active: true,
+                stopped_at: null,
                 scheduled_at: null,
                 failed_count: 0,
                 processed_count: currentSent,
@@ -842,42 +1073,68 @@ export const retryCampaign = async (req, res) => {
         const splitA = Math.max(10, Math.min(90, Number(abTest.splitPercentA || 50)));
         const media = nextCfg.media || null;
 
-        let enqueued = 0;
-        for (let i = 0; i < eligible.length; i++) {
-            const row = eligible[i];
+        const nowTs = Date.now();
+        const jobsToEnqueue = eligible.map((row, i) => {
             const isVariantB = useAb && (((i * 37) % 100) >= splitA);
             const variant = isVariantB ? 'B' : 'A';
             const tpl = isVariantB ? abTest.messageB : nextMessage;
             const jobMedia = isVariantB && abTest.mediaB?.url ? abTest.mediaB : media;
+            const leadObj = Array.isArray(row.leads) ? row.leads[0] : row.leads;
 
-            await campaignQueue.add(`camp_${id}_retry_${Date.now()}_${i}`, {
-                campaignId: id,
-                campaignLeadRowId: row.id,
-                campaignName: nextName,
-                companyId,
-                leadId: row.lead_id,
-                phone: (Array.isArray(row.leads) ? row.leads[0]?.phone : row.leads?.phone) || row.phone,
-                leadName: (Array.isArray(row.leads) ? row.leads[0]?.name : row.leads?.name) || row.lead_name || 'Cliente',
-                variables: row.variables || {},
-                variant,
-                sequenceIndex: i,
-                messageTemplate: tpl,
-                media: jobMedia,
-                enableAiFollowup: Boolean(campaign.enable_ai_followup),
-                followupAgentId: campaign.followup_agent_id || null,
-                aiWindowDays: Number(campaign.ai_window_days || 7)
-            }, {
-                delay: 0,
-                removeOnComplete: true,
-                removeOnFail: { count: 500 }
-            });
-            enqueued++;
+            return {
+                name: `camp_${id}_retry_${nowTs}_${i}`,
+                data: {
+                    campaignId: id,
+                    campaignLeadRowId: row.id,
+                    campaignName: nextName,
+                    companyId,
+                    leadId: row.lead_id,
+                    phone: leadObj?.phone || row.phone,
+                    leadName: leadObj?.name || row.lead_name || 'Cliente',
+                    variables: row.variables || {},
+                    variant,
+                    sequenceIndex: i,
+                    messageTemplate: tpl,
+                    media: jobMedia,
+                    enableAiFollowup: Boolean(campaign.enable_ai_followup),
+                    followupAgentId: campaign.followup_agent_id || null,
+                    aiWindowDays: Number(campaign.ai_window_days || 7)
+                },
+                opts: {
+                    delay: 0,
+                    removeOnComplete: true,
+                    removeOnFail: { count: 500 }
+                }
+            };
+        });
+
+        for (let i = 0; i < jobsToEnqueue.length; i += 100) {
+            await campaignQueue.addBulk(jobsToEnqueue.slice(i, i + 100));
         }
+        const enqueued = jobsToEnqueue.length;
 
         console.log(`🔁 [CAMPAIGN] Re-disparo imediato iniciado para "${nextName}" (${enqueued} destinatários).`);
         return res.json({ success: true, campaignId: id, enqueued });
     } catch (error) {
         console.error("❌ [CAMPAIGN] Erro ao reenviar campanha:", error);
         return res.status(500).json({ error: error.message || "Falha ao reenviar campanha." });
+    }
+};
+
+export const reanalyzeCampaign = async (req, res) => {
+    const companyId = req.user.companyId;
+    const { id } = req.params;
+    const { autoResume = true } = req.body || {};
+
+    try {
+        const result = await reanalyzeCampaignConversations({
+            companyId,
+            campaignId: id,
+            autoResume: Boolean(autoResume)
+        });
+        return res.json({ success: true, result });
+    } catch (error) {
+        console.error("❌ [CAMPAIGN] Erro ao reanalisar conversas da campanha:", error);
+        return res.status(500).json({ error: error.message || "Falha ao reanalisar conversas." });
     }
 };

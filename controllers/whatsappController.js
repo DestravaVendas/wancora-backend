@@ -531,19 +531,26 @@ export const refreshContactPic = async (req, res) => {
         }
 
         // 🛡️ TIMEOUT RACE: O WhatsApp pode demorar a responder se o alvo estiver offline.
-        // Forçamos o cancelamento em 10 segundos para não prender a UI do cliente.
+        // Forçamos o cancelamento em 10 segundos para não prender a UI do cliente (com cleanup do timer).
+        let timeoutId;
         const fetchPicPromise = session.sock.profilePictureUrl(targetJid, 'image');
-        const timeoutPromise = new Promise((_, reject) => 
-            setTimeout(() => reject(new Error('TIMEOUT_BAILEYS')), 10000)
-        );
+        const timeoutPromise = new Promise((_, reject) => {
+            timeoutId = setTimeout(() => reject(new Error('TIMEOUT_BAILEYS')), 10000);
+        });
 
-        const ppUrl = await Promise.race([fetchPicPromise, timeoutPromise]);
+        let ppUrl;
+        try {
+            ppUrl = await Promise.race([fetchPicPromise, timeoutPromise]);
+        } finally {
+            clearTimeout(timeoutId);
+        }
 
         if (ppUrl) {
-            // Salva a nova URL no Supabase (Atualizando o timestamp)
+            // Salva a nova URL no Supabase (cobrindo tanto @lid original quanto PN resolvido)
+            const jidsToUpdate = targetJid !== jid ? [jid, targetJid] : [jid];
             await supabase.from('contacts')
                 .update({ profile_pic_url: ppUrl, profile_pic_updated_at: new Date() })
-                .eq('jid', jid)
+                .in('jid', jidsToUpdate)
                 .eq('company_id', companyId);
 
             return res.json({ profilePicUrl: ppUrl });

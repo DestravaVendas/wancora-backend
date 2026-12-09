@@ -13,6 +13,8 @@ import { resolveSpintax } from '../utils/spintax.js';
 import { whatsappGateway } from '../services/gateway/whatsappGateway.js';
 import { aiStateStore } from '../services/ai/aiStateStore.js';
 import { leadTracker } from '../services/tracking/leadTracker.js';
+import { campaignOptoutService } from '../services/campaigns/campaignOptoutService.js';
+import getRedisClient from '../services/redisClient.js';
 
 const supabase = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_KEY, {
     auth: { persistSession: false }
@@ -94,12 +96,25 @@ const runCadenceCheck = async () => {
     if (isRunning) return;
     isRunning = true;
 
+    const redis = getRedisClient();
+    let redisLockAcquired = false;
+    if (redis && redis.status === 'ready') {
+        try {
+            const ok = await redis.set('lock:cadence_worker', '1', 'EX', 110, 'NX');
+            if (ok !== 'OK') {
+                isRunning = false;
+                return;
+            }
+            redisLockAcquired = true;
+        } catch {}
+    }
+
     try {
         const nowIso = new Date().toISOString();
 
         const { data: dueEnrollments, error } = await supabase
             .from('campaign_cadence_enrollments')
-            .select('*, campaigns(name, status, warmup_config, cadence_config, enable_ai_followup, followup_agent_id, ai_window_days)')
+            .select('*, campaigns(name, status, ai_active, warmup_config, cadence_config, enable_ai_followup, followup_agent_id, ai_window_days)')
             .eq('status', 'active')
             .lte('next_send_at', nowIso)
             .order('next_send_at', { ascending: true })
@@ -117,7 +132,7 @@ const runCadenceCheck = async () => {
 
         for (const enr of dueEnrollments) {
             const campaign = Array.isArray(enr.campaigns) ? enr.campaigns[0] : enr.campaigns;
-            if (!campaign || campaign.status === 'cancelled') {
+            if (!campaign || campaign.status === 'cancelled' || campaign.status === 'stopped' || campaign.ai_active === false) {
                 await supabase
                     .from('campaign_cadence_enrollments')
                     .update({ status: 'cancelled', next_send_at: null, updated_at: new Date().toISOString() })
@@ -169,11 +184,24 @@ const runCadenceCheck = async () => {
             ];
 
             if (enr.last_sent_at) {
+                // Inclui @lid associados via identity_map para detectar resposta mesmo quando veio via LID
+                const allReplyJids = new Set(jidVariants);
+                try {
+                    const { data: lidRows } = await supabase
+                        .from('identity_map')
+                        .select('lid_jid')
+                        .eq('company_id', enr.company_id)
+                        .in('phone_jid', jidVariants);
+                    for (const r of (lidRows || [])) {
+                        if (r.lid_jid) allReplyJids.add(r.lid_jid);
+                    }
+                } catch {}
+
                 const { data: replyRow } = await supabase
                     .from('messages')
                     .select('id')
                     .eq('company_id', enr.company_id)
-                    .in('remote_jid', jidVariants)
+                    .in('remote_jid', Array.from(allReplyJids))
                     .eq('from_me', false)
                     .gt('created_at', enr.last_sent_at)
                     .limit(1)
@@ -187,6 +215,25 @@ const runCadenceCheck = async () => {
                     console.log(`💬 [CADENCE] Lead ${cleanPhone} já respondeu. Encerrando cadência fria para IA conduzir.`);
                     continue;
                 }
+            }
+
+            // 2.0 Checa Lista de Cancelados (campaign_optouts) + Auditoria retroativa do histórico de conversa
+            const activeOptout = await campaignOptoutService.getActiveOptout(enr.company_id, cleanPhone, { campaignId: enr.campaign_id });
+            if (activeOptout) {
+                await supabase
+                    .from('campaign_cadence_enrollments')
+                    .update({ status: 'discarded', discard_reason: `Opt-out ativo (${activeOptout.reason})`, next_send_at: null, updated_at: new Date().toISOString() })
+                    .eq('id', enr.id);
+                continue;
+            }
+            const histAudit = await campaignOptoutService.auditHistoryForRefusal(enr.company_id, cleanPhone, {
+                campaignId: enr.campaign_id,
+                leadId: enr.lead_id,
+                leadName: enr.lead_name
+            });
+            if (histAudit.refused) {
+                console.log(`🚫 [CADENCE ANTI-SPAM] Recusa detectada no histórico de ${cleanPhone}. Cadência cancelada e lead movido para Lista de Cancelados.`);
+                continue;
             }
 
             if (enr.lead_id) {
@@ -205,20 +252,21 @@ const runCadenceCheck = async () => {
                 }
             }
 
-            // 3. Renderiza e envia o passo atual da cadência
+            // 3. Renderiza e envia o passo atual da cadência (+ blocos extras se configurados)
             const tz = scheduleWindow?.timezone || 'America/Sao_Paulo';
             const finalText = renderCadenceText(currentStep.message, enr.lead_name, enr.variables, tz);
+            const stepBlocks = Array.isArray(currentStep.blocks) ? currentStep.blocks : [];
             let activeSessionId = enr.session_id;
             if (!activeSessionId) {
                 const { getSessionId } = await import('../controllers/whatsappController.js');
                 activeSessionId = await getSessionId(enr.company_id);
             }
-            if (!finalText || !activeSessionId) {
+            if ((!finalText && stepBlocks.length === 0) || !activeSessionId) {
                 await supabase
                     .from('campaign_cadence_enrollments')
                     .update({
                         status: 'cancelled',
-                        discard_reason: !finalText ? 'Mensagem do passo vazia' : 'Sem sessão WhatsApp ativa',
+                        discard_reason: (!finalText && stepBlocks.length === 0) ? 'Mensagem do passo vazia' : 'Sem sessão WhatsApp ativa',
                         next_send_at: null,
                         updated_at: new Date().toISOString()
                     })
@@ -227,13 +275,26 @@ const runCadenceCheck = async () => {
             }
 
             try {
-                await whatsappGateway.sendText({
-                    sessionId: activeSessionId,
-                    companyId: enr.company_id,
-                    to: `${cleanPhone}@s.whatsapp.net`,
-                    text: finalText,
-                    origin: 'campaign'
-                });
+                if (finalText) {
+                    await whatsappGateway.sendText({
+                        sessionId: activeSessionId,
+                        companyId: enr.company_id,
+                        to: `${cleanPhone}@s.whatsapp.net`,
+                        text: finalText,
+                        origin: 'campaign'
+                    });
+                }
+
+                if (stepBlocks.length > 0) {
+                    await campaignOptoutService.sendCampaignSequenceBlocks({
+                        sessionId: activeSessionId,
+                        companyId: enr.company_id,
+                        to: `${cleanPhone}@s.whatsapp.net`,
+                        blocks: stepBlocks,
+                        renderTextFn: (raw) => renderCadenceText(raw, enr.lead_name, enr.variables, tz),
+                        origin: 'campaign'
+                    });
+                }
 
                 // 🎯 [LEAD TRACKER O(1)] Atualiza contexto da cadência/campanha em RAM + Redis
                 leadTracker.upsertLeadContext(enr.company_id, {
@@ -246,13 +307,13 @@ const runCadenceCheck = async () => {
                     campaign_name: campaign.name || 'Cadência',
                     cadence_id: enr.id,
                     agent_id: campaign.followup_agent_id || null,
+                    ai_authorized: campaign.enable_ai_followup !== false,
                     source: 'campaign_cadence',
                     offer_context: finalText
                 });
 
-                // Renova passe de IA para quando o lead responder a este toque da cadência
+                // Renova passe de IA (TTL longo 365d — só para no STOP explícito)
                 if (campaign.enable_ai_followup !== false) {
-                    const winDays = Math.max(1, Number(campaign.ai_window_days) || 7);
                     await Promise.all([
                         aiStateStore.authorizeLead(enr.company_id, cleanPhone, {
                             source: 'campaign_cadence',
@@ -260,7 +321,7 @@ const runCadenceCheck = async () => {
                             campaignName: campaign.name || 'Cadência',
                             agentId: campaign.followup_agent_id || null,
                             offerContext: finalText,
-                            ttlSeconds: winDays * 86400
+                            ttlSeconds: 365 * 86400
                         }),
                         aiStateStore.appendSessionTurn(enr.company_id, cleanPhone, 'model', finalText)
                     ]);
@@ -318,13 +379,18 @@ const runCadenceCheck = async () => {
         Logger.error('cadence', 'Erro geral no Cadence Worker', { error: e.message });
     } finally {
         isRunning = false;
+        if (redisLockAcquired && redis && redis.status === 'ready') {
+            await redis.del('lock:cadence_worker').catch(() => {});
+        }
     }
 };
 
 export const startCadenceWorker = () => {
     console.log(`📆 [CADENCE] Worker de Cadências Multi-Dias iniciado (ciclo 2 min).`);
-    setTimeout(() => {
+    const bootTimer = setTimeout(() => {
         runCadenceCheck();
-        setInterval(runCadenceCheck, CADENCE_INTERVAL_MS);
+        const iv = setInterval(runCadenceCheck, CADENCE_INTERVAL_MS);
+        if (typeof iv.unref === 'function') iv.unref();
     }, FIRST_RUN_DELAY_MS);
+    if (typeof bootTimer.unref === 'function') bootTimer.unref();
 };

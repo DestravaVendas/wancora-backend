@@ -3,12 +3,14 @@ import { z } from 'zod';
 
 export const validate = (schema) => (req, res, next) => {
     try {
-        // Valida tanto body quanto query e params, priorizando body para POST
-        const dataToValidate = { ...req.query, ...req.params, ...req.body };
-        
-        // Zod parse (lança erro se inválido)
-        schema.parse(dataToValidate);
-        
+        // Valida req.body (fallback para query/params em GET) e preserva defaults/transforms do Zod
+        const source = (req.method === 'GET' || req.method === 'DELETE')
+            ? { ...req.query, ...req.params, ...(req.body || {}) }
+            : (req.body || {});
+        const parsed = schema.parse(source);
+        if (req.method !== 'GET' && req.method !== 'DELETE' && parsed && typeof parsed === 'object') {
+            req.body = parsed;
+        }
         next();
     } catch (error) {
         if (error instanceof z.ZodError) {

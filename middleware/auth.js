@@ -9,11 +9,14 @@ const supabase = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_KEY
 export const requireAuth = async (req, res, next) => {
     try {
         const authHeader = req.headers.authorization;
-        if (!authHeader) {
-            return res.status(401).json({ error: "Token de autenticação ausente." });
+        if (!authHeader || !authHeader.startsWith('Bearer ')) {
+            return res.status(401).json({ error: "Token de autenticação ausente ou malformado." });
         }
 
-        const token = authHeader.split(' ')[1];
+        const token = authHeader.slice(7).trim();
+        if (!token) {
+            return res.status(401).json({ error: "Token de autenticação vazio." });
+        }
         
         // 1. Valida o Token JWT com o Supabase Auth
         const { data: { user }, error } = await supabase.auth.getUser(token);
@@ -78,7 +81,8 @@ export const requireAuth = async (req, res, next) => {
 
 export const requireSessionTenant = async (req, res, next) => {
     try {
-        const sessionId = req.body?.sessionId || req.params?.sessionId || req.query?.sessionId;
+        const rawSessionId = req.body?.sessionId || req.body?.session_id || req.params?.sessionId || req.query?.sessionId;
+        const sessionId = typeof rawSessionId === 'string' ? rawSessionId.trim() : '';
 
         if (!sessionId) {
             return res.status(400).json({ error: "O parâmetro sessionId é obrigatório para esta rota." });

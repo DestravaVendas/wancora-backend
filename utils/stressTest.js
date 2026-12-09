@@ -4,13 +4,22 @@ import { aiBus } from "../services/scheduler/sentinel.js";
 import { campaignQueue } from "../workers/campaignQueue.js";
 import { Logger } from "./logger.js";
 
-const supabase = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_KEY);
+const supabase = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_KEY, {
+    auth: { persistSession: false }
+});
+
+const assertStressAllowed = () => {
+    if (process.env.NODE_ENV === 'production' && process.env.ALLOW_STRESS_TEST !== 'true') {
+        throw new Error('Testes de stress estão desabilitados em produção (defina ALLOW_STRESS_TEST=true apenas em staging).');
+    }
+};
 
 /**
  * Simula o disparo de uma campanha para N leads fictícios.
  * Valida a fila do BullMQ e o comportamento do Redis.
  */
 export const runCampaignStress = async (companyId, count = 500) => {
+    assertStressAllowed();
     console.log(`🚀 [STRESS] Iniciando teste de campanha para ${count} leads...`);
     
     try {
@@ -89,6 +98,7 @@ export const runCampaignStress = async (companyId, count = 500) => {
  * Testa a consistência da IA simulando uma conversa de 5 interações.
  */
 export const runAIStress = async (companyId, leadId, iterations = 5) => {
+    assertStressAllowed();
     console.log(`🤖 [STRESS] Iniciando teste de consistência da IA...`);
     
     let targetLeadId = leadId;
@@ -107,7 +117,7 @@ export const runAIStress = async (companyId, leadId, iterations = 5) => {
         targetLeadId = newLead.id;
         phone = newLead.phone;
     } else {
-        const { data: lead } = await supabase.from('leads').select('phone').eq('id', leadId).single();
+        const { data: lead } = await supabase.from('leads').select('phone').eq('id', leadId).eq('company_id', companyId).maybeSingle();
         if (!lead) throw new Error("Lead não encontrado para teste de IA.");
         phone = lead.phone;
     }

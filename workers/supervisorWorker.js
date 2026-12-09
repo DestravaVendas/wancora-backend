@@ -133,7 +133,7 @@ const collectMetrics = async (companyId) => {
 
 // --- FORMATAÇÃO DO RELATÓRIO ---
 
-const buildReport = (metrics, companyName) => {
+const buildReport = (metrics, companyName, intervalMinutes = DEFAULT_INTERVAL_M) => {
     const now = new Date().toLocaleString('pt-BR', { timeZone: 'America/Sao_Paulo' });
 
     // Status geral baseado nas métricas
@@ -160,7 +160,7 @@ const buildReport = (metrics, companyName) => {
         `⏱️ *Risco de vácuo (>15min):* ${metrics.vacuumRisk}`,
         `🏷️ *Leads com FALHA_ATENDIMENTO:* ${metrics.failureLeads}`,
         ``,
-        `_Próximo relatório em aprox. ${DEFAULT_INTERVAL_M} minutos_`,
+        `_Próximo relatório em aprox. ${intervalMinutes} minutos_`,
         `_Wancora CRM — Supervisor Bot_`
     ].join('\n');
 };
@@ -168,7 +168,12 @@ const buildReport = (metrics, companyName) => {
 // --- ENVIO DO RELATÓRIO ---
 
 const sendReport = async (companyId, config, companyName) => {
-    const { admin_phone, session_id } = config;
+    const { admin_phone, session_id, interval_minutes } = config;
+    const cleanAdminPhone = String(admin_phone || '').replace(/\D/g, '');
+    if (cleanAdminPhone.length < 10) {
+        console.warn(`⚠️ [SUPERVISOR] admin_phone inválido para empresa ${companyName}. Relatório ignorado.`);
+        return;
+    }
 
     // Valida se a sessão está ativa
     const session = sessions.get(session_id);
@@ -181,12 +186,13 @@ const sendReport = async (companyId, config, companyName) => {
     const metrics = await collectMetrics(companyId);
     if (!metrics) return;
 
-    const report = buildReport(metrics, companyName);
+    const effectiveInterval = Number(interval_minutes) || DEFAULT_INTERVAL_M;
+    const report = buildReport(metrics, companyName, effectiveInterval);
 
     try {
         await sendMessage({
             sessionId: session_id,
-            to:        `${admin_phone}@s.whatsapp.net`,
+            to:        `${cleanAdminPhone}@s.whatsapp.net`,
             type:      'text',
             content:   report,
             companyId,
@@ -197,7 +203,7 @@ const sendReport = async (companyId, config, companyName) => {
         });
 
         lastReportSent.set(companyId, Date.now());
-        console.log(`✅ [SUPERVISOR] Relatório enviado para ${admin_phone} (empresa: ${companyName})`);
+        console.log(`✅ [SUPERVISOR] Relatório enviado para ${cleanAdminPhone} (empresa: ${companyName})`);
 
     } catch (e) {
         Logger.error('supervisor', `Falha ao enviar relatório para ${admin_phone}`, { error: e.message }, companyId);

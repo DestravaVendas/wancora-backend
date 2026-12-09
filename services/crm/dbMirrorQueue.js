@@ -45,9 +45,31 @@ export const enqueueMirrorTask = (job) => {
     setImmediate(runNext);
 };
 
-// Cache em memória de grupos já hidratados (evita chamar groupMetadata/profilePictureUrl repetidamente)
+// Cache em memória de grupos já hidratados (com cap máximo para evitar crescimento infinito)
 const hydratedGroupsCache = new Map();
+const MAX_HYDRATED_GROUPS = 2000;
 const GROUP_HYDRATE_TTL_MS = 6 * 60 * 60 * 1000;
+
+// Cache de configuração de webhook por (companyId, sessionId) — TTL 60s (elimina SELECT por mensagem)
+const webhookConfigCache = new Map();
+const WEBHOOK_CACHE_TTL_MS = 60 * 1000;
+
+const getCachedWebhookConfig = async (companyId, sessionId) => {
+    const key = `${companyId}:${sessionId}`;
+    const cached = webhookConfigCache.get(key);
+    if (cached && cached.expiresAt > Date.now()) {
+        return cached.value;
+    }
+    const { data: instance } = await supabase
+        .from('instances')
+        .select('webhook_url, webhook_enabled, id')
+        .eq('session_id', sessionId)
+        .eq('company_id', companyId)
+        .maybeSingle();
+    const val = instance || null;
+    webhookConfigCache.set(key, { value: val, expiresAt: Date.now() + WEBHOOK_CACHE_TTL_MS });
+    return val;
+};
 
 const ensureGroupMetadataAndPic = async (sock, groupJid, companyId) => {
     if (!sock || !groupJid || !companyId) return;
@@ -55,6 +77,10 @@ const ensureGroupMetadataAndPic = async (sock, groupJid, companyId) => {
     const cachedAt = hydratedGroupsCache.get(cacheKey);
     if (cachedAt && (Date.now() - cachedAt) < GROUP_HYDRATE_TTL_MS) return;
 
+    if (hydratedGroupsCache.size >= MAX_HYDRATED_GROUPS) {
+        const oldestKey = hydratedGroupsCache.keys().next().value;
+        if (oldestKey) hydratedGroupsCache.delete(oldestKey);
+    }
     hydratedGroupsCache.set(cacheKey, Date.now());
     try {
         const { data: existing } = await supabase
@@ -160,7 +186,7 @@ const processMirrorJob = async ({
             }
         }
 
-        if (!leadId) {
+        if (!leadId && !jid.includes('@lid')) {
             const purePhone = jid.split('@')[0].replace(/\D/g, '');
             const variants = [purePhone];
             if (purePhone.startsWith('55') && purePhone.length === 13 && purePhone[4] === '9') {
@@ -215,17 +241,13 @@ const processMirrorJob = async ({
 
     // (Foto de perfil já é atualizada com cache de 24h por `refreshContactInfo` acima — evita flood na Meta)
 
-    // 5. Webhook externo (se habilitado na instância)
+    // 5. Webhook externo (se habilitado na instância — com cache 60s)
     if (isRealtime) {
-        const { data: instance } = await supabase
-            .from('instances')
-            .select('webhook_url, webhook_enabled, id')
-            .eq('session_id', sessionId)
-            .maybeSingle();
+        const instance = await getCachedWebhookConfig(companyId, sessionId).catch(() => null);
 
         if (instance?.webhook_enabled && instance.webhook_url) {
             const webhookPayload = { ...messageData, pushName, participant: participantJid };
-            dispatchWebhook(instance.webhook_url, 'message.upsert', webhookPayload, instance.id);
+            dispatchWebhook(instance.webhook_url, 'message.upsert', webhookPayload, instance.id).catch(() => {});
         }
     }
 };

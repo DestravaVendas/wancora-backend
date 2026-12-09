@@ -3,6 +3,7 @@ import { GoogleGenAI, Type } from "@google/genai";
 import { whatsappGateway } from "../gateway/whatsappGateway.js";
 import { aiStateStore } from "../ai/aiStateStore.js";
 import { leadTracker } from "../tracking/leadTracker.js";
+import { campaignOptoutService } from "../campaigns/campaignOptoutService.js";
 import { updateLeadMemoryAsync } from "../ai/memorySummarizer.js";
 import { callFallbackLLM } from "../ai/llmFallback.js";
 import { getSessionId } from "../../controllers/whatsappController.js";
@@ -500,9 +501,9 @@ export const internalProcessAI = async (messageData) => {
 
     const msgTime = new Date(created_at).getTime();
     const msgAgeSeconds = (Date.now() - msgTime) / 1000;
-    // Jobs de recovery podem retomar conversas no vácuo de até 12h (ex: após queda longa)
+    // Jobs de recovery podem retomar conversas no vácuo de até 12h; reanálise manual de campanha não tem limite de 24h!
     const maxAgeSeconds = messageData.is_recovery ? (12 * 60 * 60) : 180;
-    if (msgAgeSeconds > maxAgeSeconds) {
+    if (!messageData.is_reanalyze && msgAgeSeconds > maxAgeSeconds) {
         return;
     }
 
@@ -531,6 +532,19 @@ export const internalProcessAI = async (messageData) => {
                         phone: searchPhone,
                         session_id: msgSessionId
                     });
+                } else {
+                    // 🔍 [RASTREAMENTO INTELIGENTE] Identifica lead @lid desconhecido via mensagem citada, horário e nome do perfil
+                    const fuzzyTracked = await leadTracker.resolveByMessageOrProfile(company_id, {
+                        sessionId: msgSessionId,
+                        quotedText: messageData.quoted_content || messageData.quotedText || null,
+                        pushName,
+                        lid: originalLid
+                    });
+                    if (fuzzyTracked && (fuzzyTracked.jid || fuzzyTracked.phone)) {
+                        remote_jid = fuzzyTracked.jid || `${fuzzyTracked.phone}@s.whatsapp.net`;
+                        searchPhone = String(fuzzyTracked.phone || remote_jid.split('@')[0]).replace(/\D/g, '');
+                        console.log(`🎯 [SENTINEL] LID ${originalLid} identificado por correspondência inteligente -> ${searchPhone} (${fuzzyTracked.lead_name || pushName || 'Lead'})`);
+                    }
                 }
             } catch (e) {
                 console.warn(`[WARN] [SENTINEL] Falha ao resolver LID ${remote_jid}: ${e.message}`);
@@ -559,9 +573,9 @@ export const internalProcessAI = async (messageData) => {
     ]);
 
     // 🎯 Se Redis caiu ou o passe não veio dele, reconstrói instantaneamente do LeadTracker em RAM!
-    const leadAuth = rawLeadAuth?.authorized
+    let leadAuth = rawLeadAuth?.authorized
         ? rawLeadAuth
-        : (trackedLead?.campaign_id || trackedLead?.agent_id
+        : ((trackedLead?.campaign_id || trackedLead?.agent_id) && trackedLead?.ai_authorized !== false
             ? {
                 authorized: true,
                 source: trackedLead.source || 'campaign',
@@ -572,9 +586,122 @@ export const internalProcessAI = async (messageData) => {
             }
             : rawLeadAuth);
 
+    // 🔄 [COLD-START / CAMPANHAS ANTERIORES] Se não há passe em RAM/Redis (ex: restart do servidor ou TTL antigo),
+    // consulta o último registro de campanha ativa no Supabase para garantir que a IA NUNCA deixe um lead sem resposta!
+    const isGroup = String(remote_jid || '').endsWith('@g.us');
+    if (!leadAuth?.authorized && phone && !isGroup) {
+        try {
+            const pVariants = campaignOptoutService.normalizePhoneVariants(phone);
+            if (pVariants.length > 0) {
+                const { data: recentCampLead } = await supabase
+                    .from('campaign_leads')
+                    .select('campaign_id, campaigns!inner(id, name, status, ai_active, enable_ai_followup, followup_agent_id, message_template)')
+                    .eq('company_id', company_id)
+                    .in('phone', pVariants)
+                    .eq('status', 'sent')
+                    .order('sent_at', { ascending: false })
+                    .limit(1)
+                    .maybeSingle();
+
+                const camp = Array.isArray(recentCampLead?.campaigns) ? recentCampLead.campaigns[0] : recentCampLead?.campaigns;
+                if (camp && camp.ai_active !== false && camp.enable_ai_followup !== false && !['stopped', 'cancelled'].includes(camp.status)) {
+                    leadAuth = {
+                        authorized: true,
+                        source: 'campaign',
+                        campaignId: camp.id,
+                        campaignName: camp.name || 'Campanha',
+                        agentId: camp.followup_agent_id || null,
+                        offerContext: camp.message_template || ''
+                    };
+                    leadTracker.upsertLeadContext(company_id, {
+                        phone,
+                        jid: `${phone}@s.whatsapp.net`,
+                        campaign_id: camp.id,
+                        campaign_name: camp.name || 'Campanha',
+                        agent_id: camp.followup_agent_id || null,
+                        ai_authorized: true,
+                        source: 'campaign',
+                        offer_context: camp.message_template || ''
+                    });
+                    aiStateStore.authorizeLead(company_id, phone, {
+                        source: 'campaign',
+                        campaignId: camp.id,
+                        campaignName: camp.name || 'Campanha',
+                        agentId: camp.followup_agent_id || null,
+                        offerContext: camp.message_template || '',
+                        ttlSeconds: 365 * 86400
+                    }).catch(() => {});
+                }
+            }
+        } catch {}
+    }
+
     // 🔒 [DEFESA EM PROFUNDIDADE — WHITELIST]
     if ((companyAICfg.aiConfig?.listening_mode || 'open') === 'whitelist_only' && !leadAuth?.authorized) {
         return;
+    }
+
+    // 🟢/🔴 [ESTADO REAL DA CAMPANHA + MATERIAIS + OPT-OUT]
+    // A IA SEMPRE responde enquanto ai_active !== false (mesmo se pausada, na pausa anti-ban de 5 min ou pós-cadência).
+    // Só para de responder quando o usuário clicou em STOP (ai_active === false / status === 'stopped').
+    let campaignRuntime = null;
+    if (leadAuth?.campaignId) {
+        try {
+            const { data: campRow } = await supabase
+                .from('campaigns')
+                .select('id, name, status, ai_active, ai_materials, optout_config')
+                .eq('id', leadAuth.campaignId)
+                .eq('company_id', company_id)
+                .maybeSingle();
+
+            if (campRow) {
+                campaignRuntime = { kind: 'campaign', ...campRow };
+            } else {
+                const { data: flowRow } = await supabase
+                    .from('campaign_flows')
+                    .select('id, name, status, ai_active, ai_materials, optout_config')
+                    .eq('id', leadAuth.campaignId)
+                    .eq('company_id', company_id)
+                    .maybeSingle();
+                if (flowRow) campaignRuntime = { kind: 'flow', ...flowRow };
+            }
+        } catch {}
+
+        if (campaignRuntime && (campaignRuntime.ai_active === false || campaignRuntime.status === 'stopped')) {
+            console.log(`🔴 [SENTINEL] Campanha "${campaignRuntime.name}" está ENCERRADA (STOP). IA silenciada para ${contactKey}.`);
+            supabase.from('messages')
+                .update({ ai_processed: true, ai_error: 'CAMPAIGN_STOPPED' })
+                .in('whatsapp_id', processedIds)
+                .eq('company_id', company_id)
+                .then()
+                .catch(() => {});
+            return;
+        }
+    }
+
+    // 🚫 [LISTA DE CANCELADOS / OPT-OUT]
+    // Se o lead recusou antes: ignora mensagens passivas ("ok", "valeu"), mas REATIVA automaticamente se demonstrar interesse explícito!
+    const activeOptout = await campaignOptoutService.getActiveOptout(company_id, phone, {
+        campaignId: campaignRuntime?.kind === 'campaign' ? campaignRuntime.id : null,
+        flowId: campaignRuntime?.kind === 'flow' ? campaignRuntime.id : null
+    });
+    if (activeOptout) {
+        if (campaignOptoutService.looksLikeExplicitInterest(content)) {
+            await campaignOptoutService.reactivateOptedOutLead(company_id, phone, {
+                campaignId: activeOptout.campaign_id,
+                flowId: activeOptout.flow_id
+            });
+            console.log(`♻️ [SENTINEL] Lead ${contactKey} estava na Lista de Cancelados mas demonstrou INTERESSE EXPLÍCITO! Reativado automaticamente.`);
+        } else {
+            console.log(`🔇 [SENTINEL] Lead ${contactKey} na Lista de Cancelados (Opt-Out) sem sinal de interesse. Ignorando com 0 tokens.`);
+            supabase.from('messages')
+                .update({ ai_processed: true, ai_error: 'OPTOUT_IGNORED' })
+                .eq('whatsapp_id', id)
+                .eq('company_id', company_id)
+                .then()
+                .catch(() => {});
+            return;
+        }
     }
 
     const resolvedLeadName = trackedLead?.lead_name || leadMemory.leadName || pushName || phone || 'Cliente';
@@ -816,8 +943,40 @@ export const internalProcessAI = async (messageData) => {
 
         systemInstruction += `\n\n[DIRETRIZ DE ISOLAMENTO]\nVocê está em uma conversa PRIVADA e ISOLADA com o cliente "${lead.name}".\nNUNCA mencione outros clientes ou misture contextos.\nTrate esta conversa como uma bolha única.`;
         systemInstruction += memoryBlock;
-        if (leadAuth?.authorized && leadAuth.source === 'campaign' && leadAuth.offerContext) {
+        if (leadAuth?.authorized && (leadAuth.source === 'campaign' || leadAuth.source === 'campaign_cadence' || leadAuth.source === 'flow') && leadAuth.offerContext) {
             systemInstruction += `\n[CONTEXTO DA CAMPANHA ENVIADA]\nVocê acabou de abordar este lead através da campanha "${leadAuth.campaignName || 'Campanha'}".\nMensagem exata enviada no disparo: "${leadAuth.offerContext}"\nDê continuidade natural a esta oferta com base na resposta do cliente.`;
+        }
+
+        const campaignMaterials = Array.isArray(campaignRuntime?.ai_materials) ? campaignRuntime.ai_materials : [];
+        if (campaignMaterials.length > 0) {
+            const matList = campaignMaterials
+                .map(m => `- ID: "${m.id}" | Título: "${m.title}" | Tipo: ${m.type}${m.fileName ? ` (${m.fileName})` : ''} | Quando enviar: ${m.trigger_hint || 'quando o cliente solicitar este material'}`)
+                .join('\n');
+            systemInstruction += `\n\n[MATERIAIS E ARQUIVOS DA CAMPANHA SOB DEMANDA]\nVocê tem os seguintes materiais prontos desta campanha (incluindo arquivos HTML, PDF, imagens, vídeos, áudios ou links):\n${matList}\nREGRA: Sempre que o cliente pedir apresentação, orçamento, catálogo, link ou qualquer item acima, chame imediatamente a ferramenta \`send_campaign_material\` passando o \`material_id\` exato e confirme de forma natural ao cliente.`;
+        }
+
+        const optoutCfg = campaignRuntime?.optout_config || {};
+        const refusalDetectedNow = campaignOptoutService.detectRefusalOrDisinterest(userMessage);
+        if (refusalDetectedNow && optoutCfg.enabled !== false) {
+            // Ação imediata anti-ban: já cancela cadências futuras, registra na Lista de Cancelados e envia material de despedida se configurado
+            const activeSessRefusal = msgSessionId || await getSessionId(company_id);
+            await campaignOptoutService.markLeadOptedOut({
+                companyId: company_id,
+                campaignId: campaignRuntime?.kind === 'campaign' ? campaignRuntime.id : null,
+                flowId: campaignRuntime?.kind === 'flow' ? campaignRuntime.id : null,
+                leadId: lead.id,
+                phone,
+                leadName: lead.name,
+                reason: 'not_interested',
+                lastMessage: userMessage,
+                optoutConfig: optoutCfg,
+                sessionId: activeSessRefusal,
+                remoteJid: remote_jid
+            }).catch(() => {});
+            sessionShouldClose = true;
+            systemInstruction += `\n\n[ALERTA CRÍTICO ANTI-BAN — RECUSA DETECTADA]\nO cliente acabou de recusar ou demonstrar falta de interesse.\nREGRA ABSOLUTA:\n- NÃO insista, NÃO tente reverter, NÃO faça NENHUMA pergunta de continuidade.\n- Responda em NO MÁXIMO 1 frase curta, leve e educada agradecendo e se despedindo (ex: "Perfeito, agradeço pelo retorno! Fico à disposição se precisar no futuro. Tenha um ótimo dia!").\n- O sistema já encerrou as cadências e registrou na Lista de Cancelados automaticamente.`;
+        } else if (optoutCfg.enabled !== false) {
+            systemInstruction += `\n\n[PROTOCOLO ANTI-BAN, ZERO INSISTÊNCIA & LISTA DE CANCELADOS]\n- Seja consultivo, leve e NÃO invasivo. Nunca pressione nem faça perguntas insistentes após sinais de desinteresse.\n- Se o cliente disser claramente que NÃO tem interesse, pedir para não receber mais mensagens ou recusar a oferta:\n  1. Chame OBRIGATORIAMENTE a ferramenta \`mark_lead_not_interested\` com o motivo.\n  2. Despeça-se em 1 frase curta e educada, SEM fazer novas perguntas${optoutCfg.farewell_instruction ? ` (orientação: ${optoutCfg.farewell_instruction})` : ''}${optoutCfg.send_farewell_material ? ' — o material/link de despedida será enviado automaticamente pela ferramenta.' : '.'}\n- Quando o cliente demonstrar INTERESSE REAL qualificado (pedir proposta, orçamento, agendamento ou falar com especialista), comunique claramente o transbordo humano antes de acionar \`transfer_to_human\`.`;
         }
         if (agent.tools_config?.crm_integration) {
             const { data: crmLead } = await supabase
@@ -833,7 +992,37 @@ export const internalProcessAI = async (messageData) => {
         }
         systemInstruction += `\n[CONTEXTO ATUAL]\nCliente: ${lead.name}\nHoje é: ${dataCompleta} às ${horaCompleta}\n${filesKnowledge}`;
 
-        // Libera as tools respeitando nível do agente + toggles reais de tools_config no Sênior
+        // Tools extras de Campanha (Materiais sob demanda + Lista de Cancelados/Opt-Out) disponíveis para todos os níveis
+        const campaignExtraTools = [];
+        if (campaignMaterials.length > 0) {
+            campaignExtraTools.push({
+                name: 'send_campaign_material',
+                description: 'Envia diretamente ao lead pelo WhatsApp um arquivo (HTML, PDF, imagem, vídeo, áudio) ou link configurado nos materiais desta campanha.',
+                parameters: {
+                    type: Type.OBJECT,
+                    properties: {
+                        material_id: { type: Type.STRING, description: 'O ID exato do material listado em [MATERIAIS E ARQUIVOS DA CAMPANHA SOB DEMANDA].' },
+                        custom_caption: { type: Type.STRING, description: 'Legenda curta e natural opcional para acompanhar o envio.' }
+                    },
+                    required: ['material_id']
+                }
+            });
+        }
+        if (optoutCfg.enabled !== false && !refusalDetectedNow) {
+            campaignExtraTools.push({
+                name: 'mark_lead_not_interested',
+                description: 'Registra que o cliente não tem interesse ou pediu para sair da lista. Cancela imediatamente futuras cadências, adiciona na Lista de Cancelados e envia o link/material de despedida se configurado.',
+                parameters: {
+                    type: Type.OBJECT,
+                    properties: {
+                        reason: { type: Type.STRING, description: 'Motivo curto (ex: not_interested, stop_requested).' }
+                    },
+                    required: ['reason']
+                }
+            });
+        }
+
+        // Libera as tools respeitando nível do agente + toggles reais de tools_config no Sênior + campaignExtraTools
         let toolsConfig = [];
         if (agent.level === 'senior') {
             const allowDrive = agent.tools_config?.drive_integration !== false;
@@ -843,7 +1032,7 @@ export const internalProcessAI = async (messageData) => {
                 if (t.name === 'check_availability' || t.name === 'schedule_meeting') return allowCalendar;
                 return true;
             });
-            toolsConfig = [{ functionDeclarations: allowedSeniorTools }];
+            toolsConfig = [{ functionDeclarations: [...allowedSeniorTools, ...campaignExtraTools] }];
         } else if (agent.level === 'pleno') {
             const allowCalendar = agent.tools_config?.calendar_integration !== false;
             const allowedPlenoTools = ALL_TOOLS.filter(t => {
@@ -851,10 +1040,10 @@ export const internalProcessAI = async (messageData) => {
                 if (t.name === 'check_availability' || t.name === 'schedule_meeting') return allowCalendar;
                 return false;
             });
-            toolsConfig = [{ functionDeclarations: allowedPlenoTools }];
+            toolsConfig = [{ functionDeclarations: [...allowedPlenoTools, ...campaignExtraTools] }];
         } else {
             // Junior
-            toolsConfig = [{ functionDeclarations: ALL_TOOLS.filter(t => t.name === 'transfer_to_human') }];
+            toolsConfig = [{ functionDeclarations: [...ALL_TOOLS.filter(t => t.name === 'transfer_to_human'), ...campaignExtraTools] }];
         }
 
         // 🧠 IMPLEMENTAÇÃO SDK ESTÁVEL COM RETRY DUPLO (503 e 429)
@@ -868,15 +1057,25 @@ export const internalProcessAI = async (messageData) => {
         //        consome cota. Se esgotar, retorna NULL — nunca joga erro para cima e nunca mata a fila.
         const generateWithRetry = async (currentContents, retryCount = 0) => {
             try {
-                return await ai.models.generateContent({
-                    model: activeModel,
-                    contents: currentContents,
-                    config: {
-                        systemInstruction,
-                        tools: toolsConfig,
-                        temperature: 0.5
-                    }
-                });
+                let timer;
+                try {
+                    return await Promise.race([
+                        ai.models.generateContent({
+                            model: activeModel,
+                            contents: currentContents,
+                            config: {
+                                systemInstruction,
+                                tools: toolsConfig,
+                                temperature: 0.5
+                            }
+                        }),
+                        new Promise((_, reject) => {
+                            timer = setTimeout(() => reject(new Error('ETIMEDOUT: Gemini generateContent timeout (25s)')), 25000);
+                        })
+                    ]);
+                } finally {
+                    if (timer) clearTimeout(timer);
+                }
             } catch (err) {
                 const msg = String(err?.message || '');
                 const is503 = msg.includes('503') || err.status === 503;
@@ -928,7 +1127,7 @@ export const internalProcessAI = async (messageData) => {
                         console.warn(`[WARN] [GEMINI 429] Tentando fallback para ${fallbackLiteModel} (quota separada)...`);
                         activeModel = fallbackLiteModel;
                         await delay(3000);
-                        return generateWithRetry(currentContents, 1);
+                        return generateWithRetry(currentContents, 2);
                     }
                     // 🛡️ CAMADA 3: ambos os modelos Gemini em 429 → provedor OpenAI-compatible de emergência
                     const fallback429 = await callFallbackLLM({
@@ -977,16 +1176,20 @@ export const internalProcessAI = async (messageData) => {
             const toolResults = [];
 
             // Adiciona a resposta do modelo (que contém as chamadas de função) ao histórico
-            contents.push(response.candidates[0].content);
+            const modelContent = response?.candidates?.[0]?.content;
+            if (!modelContent) break;
+            contents.push(modelContent);
 
             for (const call of functionCalls) {
-                console.log(`   🛠️ Executando Tool: ${call.name} com args:`, call.args);
+                const args = (call && typeof call.args === 'object' && call.args !== null) ? call.args : {};
+                console.log(`   🛠️ Executando Tool: ${call.name} com args:`, args);
                 let output = {};
 
                 try {
                     if (call.name === 'check_availability') {
-                        const safeDateArgs = call.args.dateISO || call.args.date || call.args.date_iso;
-                        output = await checkAvailability(company_id, safeDateArgs);
+                        const safeDateArgs = args.dateISO || args.date || args.date_iso;
+                        const agentTz = agent.flow_config?.timezone || 'America/Sao_Paulo';
+                        output = await checkAvailability(company_id, safeDateArgs, agentTz);
                     }
                     else if (call.name === 'schedule_meeting') {
                         // Lazy lookup de lead.id e owner_id apenas quando a tool de agendamento é invocada
@@ -1013,20 +1216,20 @@ export const internalProcessAI = async (messageData) => {
                             }
                         }
 
-                        let finalIso = call.args.dateISO;
+                        let finalIso = args.dateISO;
 
                         // Polyfill dinâmico caso a IA cometa o erro de desmembrar date e time
-                        if (!finalIso && call.args.date) {
-                            const t = call.args.time || "00:00:00";
-                            if (call.args.date.includes('T')) {
-                                finalIso = call.args.date;
+                        if (!finalIso && args.date) {
+                            const t = args.time || "00:00:00";
+                            if (String(args.date).includes('T')) {
+                                finalIso = args.date;
                             } else {
-                                finalIso = `${call.args.date}T${t}`;
+                                finalIso = `${args.date}T${t}`;
                                 if (!finalIso.includes('-03:00') && !finalIso.includes('Z')) finalIso += '-03:00';
                             }
                         }
 
-                        output = await scheduleMeeting(company_id, lead.id, call.args.title, finalIso, call.args.description, lead.owner_id);
+                        output = await scheduleMeeting(company_id, lead.id, args.title, finalIso, args.description, lead.owner_id);
                         if (output && !output.error) {
                             sessionShouldClose = true; // Encerra sessão de primeiro atendimento após agendamento concluído
                         }
@@ -1035,7 +1238,7 @@ export const internalProcessAI = async (messageData) => {
                         await aiStateStore.pauseAI(company_id, contactKey, 'ai_handoff');
                         await aiStateStore.clearActiveAgentSession?.(company_id, contactKey).catch?.(() => {});
                         const reportingPhones = agent.tools_config?.reporting_phones || [];
-                        await handoffAndReport(company_id, lead.id, remote_jid, call.args.summary, call.args.reason, reportingPhones);
+                        await handoffAndReport(company_id, lead.id, remote_jid, args.summary, args.reason, reportingPhones, msgSessionId);
                         const processedIdsHandoff = Array.isArray(messageData.batchedIds) && messageData.batchedIds.length > 0
                             ? Array.from(new Set([...messageData.batchedIds, id].filter(Boolean)))
                             : [id];
@@ -1047,10 +1250,45 @@ export const internalProcessAI = async (messageData) => {
                         return; // Encerra a IA imediatamente, humano assumiu
                     }
                     else if (call.name === 'search_files') {
-                        output = await searchFiles(company_id, call.args.query, agent.tools_config?.drive_folder_id || null);
+                        output = await searchFiles(company_id, args.query, agent.tools_config?.drive_folder_id || null);
                     }
                     else if (call.name === 'send_file') {
-                        output = await sendFile(company_id, remote_jid, call.args.google_id);
+                        output = await sendFile(company_id, remote_jid, args.google_id, msgSessionId, agent.tools_config?.drive_folder_id || null);
+                    }
+                    else if (call.name === 'send_campaign_material') {
+                        const mat = campaignMaterials.find(m => m.id === args.material_id);
+                        const activeSess = msgSessionId || await getSessionId(company_id);
+                        if (!mat) {
+                            output = { error: `Material "${args.material_id}" não encontrado nesta campanha.` };
+                        } else if (!activeSess) {
+                            output = { error: 'Sessão WhatsApp indisponível no momento.' };
+                        } else {
+                            output = await campaignOptoutService.sendCampaignMaterialItem({
+                                sessionId: activeSess,
+                                companyId: company_id,
+                                to: remote_jid,
+                                material: mat,
+                                customCaption: args.custom_caption || '',
+                                origin: 'ai'
+                            });
+                        }
+                    }
+                    else if (call.name === 'mark_lead_not_interested') {
+                        const activeSess = msgSessionId || await getSessionId(company_id);
+                        output = await campaignOptoutService.markLeadOptedOut({
+                            companyId: company_id,
+                            campaignId: campaignRuntime?.kind === 'campaign' ? campaignRuntime.id : null,
+                            flowId: campaignRuntime?.kind === 'flow' ? campaignRuntime.id : null,
+                            leadId: lead.id,
+                            phone,
+                            leadName: lead.name,
+                            reason: args.reason || 'not_interested',
+                            lastMessage: userMessage,
+                            optoutConfig: optoutCfg,
+                            sessionId: activeSess,
+                            remoteJid: remote_jid
+                        });
+                        sessionShouldClose = true;
                     }
                 } catch (toolError) {
                     console.error("   ❌ Erro na Tool:", toolError.message);
@@ -1112,8 +1350,23 @@ export const internalProcessAI = async (messageData) => {
 
         if (phoneVariants.length > 0) {
             if (shouldDiscardLead) {
-                console.log(`   🚫 [DESCARTE IA] Encerrando cadências/campanhas ativas para ${phone} (recusa definitiva).`);
-                supabase.from('campaign_cadence_enrollments')
+                const activeOptoutConfig = campaignRuntime?.optout_config || null;
+                const isLocalDiscard = Boolean(activeOptoutConfig?.allow_other_campaigns) && Boolean(campaignRuntime?.id);
+                console.log(`   🚫 [DESCARTE IA] Encerrando ${isLocalDiscard ? 'apenas campanha/fluxo atual' : 'cadências/campanhas ativas'} e registrando Opt-Out para ${phone}.`);
+                if (!refusalDetectedNow) {
+                    campaignOptoutService.markLeadOptedOut({
+                        companyId: company_id,
+                        campaignId: campaignRuntime?.kind === 'campaign' ? campaignRuntime.id : null,
+                        flowId: campaignRuntime?.kind === 'flow' ? campaignRuntime.id : null,
+                        leadId: lead?.id || null,
+                        phone,
+                        leadName: lead?.name || pushName || null,
+                        reason: 'ai_discard_tag',
+                        lastMessage: userMessage,
+                        optoutConfig: activeOptoutConfig
+                    }).catch(() => {});
+                }
+                let cadenceCancelQ = supabase.from('campaign_cadence_enrollments')
                     .update({
                         status: 'discarded',
                         discard_reason: 'Recusa definitiva identificada pela IA',
@@ -1121,22 +1374,26 @@ export const internalProcessAI = async (messageData) => {
                     })
                     .eq('company_id', company_id)
                     .in('phone', phoneVariants)
-                    .in('status', ['active', 'replied', 'paused'])
-                    .then(() => {})
-                    .catch(() => {});
+                    .in('status', ['active', 'replied', 'paused']);
+                if (isLocalDiscard && campaignRuntime?.kind === 'campaign') {
+                    cadenceCancelQ = cadenceCancelQ.eq('campaign_id', campaignRuntime.id);
+                }
+                cadenceCancelQ.then(() => {}).catch(() => {});
 
-                // Encerra também eventuais Fluxos Visuais ativos para este lead
-                if (lead?.id) {
-                    supabase.from('campaign_flow_runs')
+                // Encerra também eventuais Fluxos Visuais ativos para este lead (respeitando escopo local se allow_other_campaigns)
+                if (lead?.id && (!isLocalDiscard || campaignRuntime?.kind === 'flow')) {
+                    let flowStopQ = supabase.from('campaign_flow_runs')
                         .update({
                             status: 'stopped',
                             updated_at: new Date().toISOString()
                         })
                         .eq('company_id', company_id)
                         .eq('lead_id', lead.id)
-                        .in('status', ['running', 'waiting_delay', 'waiting_reply'])
-                        .then(() => {})
-                        .catch(() => {});
+                        .in('status', ['running', 'waiting_delay', 'waiting_reply']);
+                    if (isLocalDiscard && campaignRuntime?.kind === 'flow') {
+                        flowStopQ = flowStopQ.eq('flow_id', campaignRuntime.id);
+                    }
+                    flowStopQ.then(() => {}).catch(() => {});
                 }
 
                 // Marca tag DESCARTADO_IA no lead para evitar re-envio em recorrências futuras
@@ -1211,12 +1468,15 @@ export const internalProcessAI = async (messageData) => {
                 }
 
                 // Se já existe uma resposta nossa enviada DEPOIS desta mensagem do cliente, aborta para nunca duplicar
-                if (msgTime && !Number.isNaN(msgTime)) {
+                // (Em modo is_reanalyze, o operador pediu explicitamente para retomar a conversa pendente)
+                if (!messageData.is_reanalyze && msgTime && !Number.isNaN(msgTime)) {
+                    const jidVariantsReply = campaignOptoutService.normalizePhoneVariants(phone).map(v => `${v}@s.whatsapp.net`);
+                    if (!jidVariantsReply.includes(remote_jid)) jidVariantsReply.push(remote_jid);
                     const { data: newerReply } = await supabase
                         .from('messages')
                         .select('id')
                         .eq('company_id', company_id)
-                        .eq('remote_jid', remote_jid)
+                        .in('remote_jid', jidVariantsReply)
                         .eq('from_me', true)
                         .gt('created_at', new Date(msgTime).toISOString())
                         .limit(1)
@@ -1392,21 +1652,19 @@ export const internalProcessAI = async (messageData) => {
 
         const isAuthError = error.message?.includes('API key') || error.message?.includes('API_KEY_INVALID') || error.status === 401 || error.status === 403;
         if (isAuthError) {
-            console.error(`   ❌ [SENTINEL] Erro de autenticação crítico (API Key inválida). Pausando robôs e marcando mensagem com erro INVALID_API_KEY para empresa ${company_id}.`);
+            console.error(`   ❌ [SENTINEL] Erro de autenticação crítico (API Key inválida). Ativando circuit-breaker (10 min) e marcando mensagem com INVALID_API_KEY para empresa ${company_id}.`);
             try {
+                // 🛡️ Ativa circuit-breaker no Redis/RAM sem destruir bot_status dos leads no banco
                 await Promise.all([
                     aiStateStore.markKeyInvalid(company_id, 600),
                     supabase.from('messages')
                         .update({ ai_processed: true, ai_error: 'INVALID_API_KEY' })
                         .eq('whatsapp_id', id)
-                        .eq('company_id', company_id),
-                    supabase.from('leads')
-                        .update({ bot_status: 'off' })
                         .eq('company_id', company_id)
                 ]);
-                Logger.error('sentinel', `Erro Fatal IA: API Key Inválida/Expirada. Robôs pausados.`, { error: error.message }, company_id);
+                Logger.error('sentinel', `Erro Fatal IA: API Key Inválida/Expirada. Circuit-breaker ativado por 10 min.`, { error: error.message }, company_id);
             } catch (dbErr) {
-                console.error(`   ❌ [SENTINEL] Falha ao desativar bot/atualizar status no erro de API Key:`, dbErr.message);
+                console.error(`   ❌ [SENTINEL] Falha ao ativar circuit-breaker/atualizar status no erro de API Key:`, dbErr.message);
             }
         } else {
             if (error.message?.includes('404')) {

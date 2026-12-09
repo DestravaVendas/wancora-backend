@@ -39,48 +39,67 @@ export const dispatchWebhook = async (url, event, data, instanceId) => {
         data
     };
 
-    // Serializa uma única vez — mesma string que será assinada E enviada
-    // Garante que assinatura e corpo são identicamente consistentes
-    const payloadString = JSON.stringify(payload);
-
     let status = 0;
     let responseBody = '';
-
-    // Monta os headers base
-    const headers = {
-        'Content-Type': 'application/json',
-    };
-
-    // Adiciona assinatura HMAC se o secret estiver configurado
-    const signingSecret = process.env.WEBHOOK_SIGNING_SECRET;
-    if (signingSecret) {
-        headers['X-Wancora-Signature'] = generateHmacSignature(payloadString, signingSecret);
-        headers['X-Wancora-Timestamp'] = payload.timestamp; // Útil para o receptor rejeitar replays antigos
-    } else {
-        console.warn('⚠️ [WEBHOOK] WEBHOOK_SIGNING_SECRET não configurado. Webhook enviado SEM assinatura HMAC.');
-    }
+    let safeLogUrl = url;
+    try {
+        const u = new URL(url);
+        safeLogUrl = `${u.origin}${u.pathname}`;
+    } catch {}
 
     try {
         // Proteção anti-SSRF com resolução DNS antes de disparar requisição externa
         await assertSafeExternalUrlWithDns(url);
 
-        // Envia o body já serializado (string) sem seguir redirects (evita bypass 302 -> metadata)
-        const res = await axios.post(url, payloadString, { 
-            headers, 
-            timeout: 3000,
-            maxRedirects: 0,
-            maxContentLength: 1024 * 1024,
-            httpAgent,
-            httpsAgent
-        });
-        status = res.status;
-        const serializedRes = res.data === undefined ? '' : (typeof res.data === 'string' ? res.data : JSON.stringify(res.data));
-        responseBody = serializedRes.substring(0, 1000);
+        // Serializa dentro do try (protege contra objetos circulares/BigInt)
+        const payloadString = JSON.stringify(payload);
+
+        const headers = {
+            'Content-Type': 'application/json',
+        };
+
+        const signingSecret = process.env.WEBHOOK_SIGNING_SECRET;
+        if (signingSecret) {
+            headers['X-Wancora-Signature'] = generateHmacSignature(payloadString, signingSecret);
+            headers['X-Wancora-Timestamp'] = payload.timestamp;
+        } else {
+            console.warn('⚠️ [WEBHOOK] WEBHOOK_SIGNING_SECRET não configurado. Webhook enviado SEM assinatura HMAC.');
+        }
+
+        // Retry automático (até 2 tentativas extras) apenas para 5xx ou erro de rede/timeout
+        const MAX_ATTEMPTS = 3;
+        let lastError = null;
+        for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+            try {
+                const res = await axios.post(url, payloadString, {
+                    headers,
+                    timeout: 4000,
+                    maxRedirects: 0,
+                    maxContentLength: 1024 * 1024,
+                    httpAgent,
+                    httpsAgent
+                });
+                status = res.status;
+                const serializedRes = res.data === undefined ? '' : (typeof res.data === 'string' ? res.data : JSON.stringify(res.data));
+                responseBody = serializedRes.substring(0, 1000);
+                lastError = null;
+                break;
+            } catch (err) {
+                lastError = err;
+                const httpStatus = err.response?.status;
+                const isRetryable = !httpStatus || httpStatus >= 500 || httpStatus === 429;
+                if (!isRetryable || attempt === MAX_ATTEMPTS) {
+                    throw err;
+                }
+                await new Promise(r => setTimeout(r, 500 * attempt));
+            }
+        }
+        if (lastError) throw lastError;
 
     } catch (error) {
         status = error.response ? error.response.status : 500;
-        responseBody = error.message;
-        console.error(`❌ [WEBHOOK] Falha ao enviar para ${url}:`, error.message);
+        responseBody = String(error.message || 'Erro desconhecido').substring(0, 1000);
+        console.error(`❌ [WEBHOOK] Falha ao enviar para ${safeLogUrl}:`, error.message);
     } finally {
         // Grava log no banco se tivermos o instanceId (Compliance com DATABASE_SCHEMA)
         if (instanceId) {

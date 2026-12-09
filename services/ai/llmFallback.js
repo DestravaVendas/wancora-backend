@@ -146,6 +146,7 @@ export const callFallbackLLM = async ({
             });
 
             if (!response.ok) {
+                try { await response.body?.cancel?.(); } catch {}
                 console.warn(`[WARN] [LLM FALLBACK] Provedor ${provider.name} retornou HTTP ${response.status}. Tentando próximo...`);
                 continue;
             }

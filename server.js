@@ -1,5 +1,4 @@
 
-import './instrument.js'; // Sentry deve ser o primeiro import
 import 'dotenv/config'; 
 import { Logger } from './utils/logger.js'; // MOVIDO PARA O TOPO
 import { createRequire } from 'module';
@@ -9,7 +8,6 @@ import express from 'express';
 import cors from 'cors';
 import compression from 'compression'; 
 import helmet from 'helmet'; 
-import * as Sentry from "@sentry/node";
 import axios from 'axios'; 
 import { createClient } from "@supabase/supabase-js";
 import { startSession, shutdownAllSessions } from './services/baileys/connection.js';
@@ -23,6 +21,7 @@ import { startCadenceWorker } from './workers/cadenceWorker.js';
 import { startRecurrenceWorker } from './workers/recurrenceWorker.js';
 import { startSupervisorWorker } from './workers/supervisorWorker.js';
 import { startOrchestratorWorker } from './workers/orchestratorWorker.js';
+import { startDailyCampaignDigestWorker } from './workers/dailyCampaignDigestWorker.js';
 import { startGuardianWorker } from './services/scheduler/guardianWorker.js'; // NOVO: Wancora Guardian
 import { errorHandler } from './middleware/errorHandler.js'; // NOVO: Middleware
 import { apiLimiter as redisApiLimiter } from './middleware/limiter.js'; // [SECURITY PATCH] Redis Rate Limiter
@@ -60,17 +59,21 @@ process.on('unhandledRejection', (reason, promise) => {
 });
 
 // --- GRACEFUL SHUTDOWN (Zero-Conflict Deploy) ---
+let isShuttingDown = false;
 const handleShutdown = async (signal) => {
+    if (isShuttingDown) return;
+    isShuttingDown = true;
     console.log(`\n🛑 [${signal}] Recebido. Iniciando encerramento limpo...`);
-    
-    // 1. Fecha conexões do Baileys (Evita erro 440 Stream Conflict no próximo boot)
-    await shutdownAllSessions();
-    
-    // 2. Aguarda um pouco para limpeza de buffers
-    setTimeout(() => {
-        console.log('👋 Wancora Backend encerrado. Até logo!');
-        process.exit(0);
-    }, 1500);
+    try {
+        await shutdownAllSessions();
+    } catch (err) {
+        console.error('⚠️ [SHUTDOWN] Erro ao encerrar sessões Baileys:', err?.message || err);
+    } finally {
+        setTimeout(() => {
+            console.log('👋 Wancora Backend encerrado. Até logo!');
+            process.exit(0);
+        }, 1500).unref();
+    }
 };
 
 process.on('SIGTERM', () => handleShutdown('SIGTERM'));
@@ -120,8 +123,7 @@ app.use(helmet({
 // Configuração do CORS Restrito (Comparação Exata)
 const allowedOrigins = [
     process.env.FRONTEND_URL || 'https://wancora-crm.netlify.app',
-    'http://localhost:3000',
-    'http://127.0.0.1:3000'
+    ...(process.env.NODE_ENV !== 'production' ? ['http://localhost:3000', 'http://127.0.0.1:3000'] : [])
 ].map(o => o.replace(/\/$/, ''));
 
 app.use(cors({
@@ -156,11 +158,15 @@ app.get('/health', (req, res) => {
 });
 
 app.get('/api/v1/health', (req, res) => {
+    const mem = process.memoryUsage();
     res.status(200).json({ 
         status: 'online', 
         timestamp: new Date().toISOString(),
         service: 'Wancora API',
-        version: pkg.version // Lido dinamicamente do package.json
+        version: pkg.version, // Lido dinamicamente do package.json
+        uptimeSeconds: Math.floor(process.uptime()),
+        memoryMb: Math.round(mem.rss / 1024 / 1024),
+        heapUsedMb: Math.round(mem.heapUsed / 1024 / 1024)
     });
 });
 
@@ -173,10 +179,7 @@ app.use('/api/v1/management', managementRoutes);
 app.use('/api/v1/cloud', cloudRoutes);
 app.use('/api/v1/flows', flowRoutes);
 
-// Sentry Error Handler (Antes do nosso handler customizado)
-Sentry.setupExpressErrorHandler(app);
-
-// Handler Global de Erros (NOVO)
+// Handler Global de Erros (Monitoramento nativo Wancora via Logger + Supabase)
 app.use(errorHandler);
 
 /**
@@ -256,6 +259,7 @@ app.listen(PORT, '0.0.0.0', () => {
             startSupervisorWorker(); // 🤖 Relatórios de status via WhatsApp para o admin
             startGuardianWorker(); // 👁️ Wancora Guardian: Monitora Baileys e Gemini API
             startOrchestratorWorker(); // 🧠 IA Orquestradora & Supervisora de Campanhas
+            startDailyCampaignDigestWorker(); // 📊 Relatório Diário de Fim de Dia & Limpeza Anti-Spam
         }
     }, 2000);
 });

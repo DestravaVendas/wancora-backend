@@ -117,23 +117,27 @@ const processRetention = async () => {
                                 fields: 'webViewLink'
                             });
 
-                            // Atualiza com link do Drive
-                            await supabase.from('messages').update({
+                            // Atualiza com link do Drive (só apaga do Storage se UPDATE tiver sucesso)
+                            const { error: updErr } = await supabase.from('messages').update({
                                 media_url: driveRes.data.webViewLink,
                                 content: (msg.content || '') + `\n\n[Arquivado no Google Drive em ${new Date().toLocaleDateString('pt-BR', { timeZone: 'America/Sao_Paulo' })}]`
-                            }).eq('id', msg.id);
+                            }).eq('id', msg.id).eq('company_id', company.id);
 
-                            shouldDeleteFromStorage = true;
+                            if (!updErr) {
+                                shouldDeleteFromStorage = true;
+                            }
                         } else {
                             console.warn(`⚠️ [LIFECYCLE] Falha no download de ${storagePath}; mantendo arquivo no Storage para evitar perda de dados.`);
                         }
                     } else {
                         // 2. Se NÃO tem Drive, apenas marca como expirado e libera espaço
-                        await supabase.from('messages').update({
+                        const { error: updErr } = await supabase.from('messages').update({
                             media_url: null, // Remove URL para não quebrar UI
                             content: (msg.content || '') + `\n\n🚫 [Arquivo expirou e foi removido em ${new Date().toLocaleDateString('pt-BR', { timeZone: 'America/Sao_Paulo' })} (Sem backup configurado)]`
-                        }).eq('id', msg.id);
-                        shouldDeleteFromStorage = true;
+                        }).eq('id', msg.id).eq('company_id', company.id);
+                        if (!updErr) {
+                            shouldDeleteFromStorage = true;
+                        }
                     }
 
                     // 3. Só deleta do Supabase Storage quando seguro

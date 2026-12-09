@@ -10,11 +10,12 @@ export const normalizeJid = (jid) => {
     // Se for broadcast de status
     if (jidStr === 'status@broadcast') return jidStr;
     
-    // Trata JIDs com '@' (Ex: 55119999:12@s.whatsapp.net ou 55119999@s.whatsapp.net:12)
+    // Trata JIDs com '@' (Ex: 55119999:12@s.whatsapp.net ou 55119999@c.us)
     if (jidStr.includes('@')) {
         const [rawUser, rawDomain] = jidStr.split('@');
         const user = rawUser.split(':')[0];
-        const domain = (rawDomain || '').split(':')[0];
+        let domain = (rawDomain || '').split(':')[0];
+        if (domain === 'c.us') domain = 's.whatsapp.net';
 
         if (domain === 'g.us' || domain === 's.whatsapp.net' || domain === 'lid' || domain === 'newsletter') {
             return `${user}@${domain}`;
@@ -32,25 +33,31 @@ export const normalizeJid = (jid) => {
     return jidStr; // Fallback se não bater padrões
 };
 
-// Desenrola mensagens complexas (ViewOnce, Ephemeral, Edited, DocumentWithCaption)
+// Desenrola mensagens complexas aninhadas (ViewOnce, Ephemeral, Edited, DocumentWithCaption)
 export const unwrapMessage = (msg) => {
     if (!msg?.message) return msg;
     let content = msg.message;
-    
-    if (content?.ephemeralMessage?.message) content = content.ephemeralMessage.message;
-    if (content?.viewOnceMessage?.message) content = content.viewOnceMessage.message;
-    if (content?.viewOnceMessageV2?.message) content = content.viewOnceMessageV2.message;
-    if (content?.viewOnceMessageV2Extension?.message) content = content.viewOnceMessageV2Extension.message;
-    
-    // Suporte a Documento com Legenda (Aninhamento específico do Baileys/WA)
-    if (content?.documentWithCaptionMessage?.message) {
-        content = content.documentWithCaptionMessage.message;
+
+    for (let depth = 0; depth < 5 && content; depth++) {
+        if (content?.ephemeralMessage?.message) {
+            content = content.ephemeralMessage.message;
+        } else if (content?.viewOnceMessage?.message) {
+            content = content.viewOnceMessage.message;
+        } else if (content?.viewOnceMessageV2?.message) {
+            content = content.viewOnceMessageV2.message;
+        } else if (content?.viewOnceMessageV2Extension?.message) {
+            content = content.viewOnceMessageV2Extension.message;
+        } else if (content?.documentWithCaptionMessage?.message) {
+            content = content.documentWithCaptionMessage.message;
+        } else if (content?.editedMessage) {
+            const inner = content.editedMessage.message?.protocolMessage?.editedMessage || content.editedMessage.message;
+            if (!inner || inner === content) break;
+            content = inner;
+        } else {
+            break;
+        }
     }
-    
-    if (content?.editedMessage) {
-        content = content.editedMessage.message?.protocolMessage?.editedMessage || content.editedMessage.message || content;
-    }
-    
+
     return { ...msg, message: content || msg.message };
 };
 
@@ -122,6 +129,7 @@ export const getBody = (msg) => {
     
     // Enquetes (Criação)
     if (msg.pollCreationMessageV3) return msg.pollCreationMessageV3.name;
+    if (msg.pollCreationMessageV2) return msg.pollCreationMessageV2.name;
     if (msg.pollCreationMessage) return msg.pollCreationMessage.name;
     
     // Locations

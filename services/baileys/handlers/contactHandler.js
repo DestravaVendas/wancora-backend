@@ -43,12 +43,13 @@ export const handlePresenceUpdate = async (presenceUpdate, companyId) => {
         // --- DEBOUNCE PARA EVITAR PISCAR (ONLINE/OFFLINE) ---
         // O WhatsApp as vezes manda 'unavailable' logo depois de 'available'.
         // Vamos segurar o 'unavailable' por 5 segundos. Se virar 'available' de novo, cancelamos.
+        const debounceKey = `${companyId}:${jid}`;
         
         if (isOnline) {
             // Se ficou online, limpa qualquer timeout de offline pendente
-            if (presenceDebounce.has(jid)) {
-                clearTimeout(presenceDebounce.get(jid));
-                presenceDebounce.delete(jid);
+            if (presenceDebounce.has(debounceKey)) {
+                clearTimeout(presenceDebounce.get(debounceKey));
+                presenceDebounce.delete(debounceKey);
             }
             
             // Atualiza imediatamente
@@ -63,7 +64,7 @@ export const handlePresenceUpdate = async (presenceUpdate, companyId) => {
 
         } else {
             // Se ficou offline (unavailable), agenda a atualização
-            if (!presenceDebounce.has(jid)) {
+            if (!presenceDebounce.has(debounceKey)) {
                 const timeout = setTimeout(() => {
                     supabase.from('contacts')
                         .update({ 
@@ -72,10 +73,10 @@ export const handlePresenceUpdate = async (presenceUpdate, companyId) => {
                         })
                         .eq('jid', jid) 
                         .eq('company_id', companyId)
-                        .then(() => presenceDebounce.delete(jid));
+                        .then(() => presenceDebounce.delete(debounceKey));
                 }, 5000); // 5 segundos de tolerância
 
-                presenceDebounce.set(jid, timeout);
+                presenceDebounce.set(debounceKey, timeout);
             }
         }
     }
@@ -88,7 +89,7 @@ export const handlePresenceUpdate = async (presenceUpdate, companyId) => {
 export const handleContactsLidOnly = async (contacts, companyId) => {
     if (!contacts || contacts.length === 0) return;
 
-    const lidBatch = [];
+    const lidMap = new Map();
     for (const c of contacts) {
         if (!c?.id || !c?.lid) continue;
         const idNorm = normalizeJid(c.id);
@@ -105,7 +106,7 @@ export const handleContactsLidOnly = async (contacts, companyId) => {
         }
 
         if (finalPn.includes('@s.whatsapp.net')) {
-            lidBatch.push({
+            lidMap.set(finalLid, {
                 lid_jid: finalLid,
                 phone_jid: finalPn,
                 company_id: companyId
@@ -113,14 +114,16 @@ export const handleContactsLidOnly = async (contacts, companyId) => {
         }
     }
 
+    const lidBatch = Array.from(lidMap.values());
     if (lidBatch.length > 0) {
         const CHUNK = 500;
         for (let i = 0; i < lidBatch.length; i += CHUNK) {
-            await supabase
+            const { error } = await supabase
                 .from('identity_map')
-                .upsert(lidBatch.slice(i, i + CHUNK), { onConflict: 'lid_jid, company_id' })
-                .then(() => {})
-                .catch(() => {});
+                .upsert(lidBatch.slice(i, i + CHUNK), { onConflict: 'lid_jid, company_id' });
+            if (error) {
+                console.warn(`⚠️ [CONTACT LID] Falha upsert chunk:`, error.message);
+            }
         }
     }
 };

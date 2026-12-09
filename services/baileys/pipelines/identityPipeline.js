@@ -10,12 +10,12 @@ const supabase = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_KEY
 class IdentityResolver {
     constructor() {
         // Fallback em memória (Ram LRU) caso o Redis não esteja disponível.
-        // Array de [{ key, value, expiresAt }]
         this.memoryCache = new Map();
-        // Limpeza de memória a cada 5 min
+        this.maxSize = 5000;
         this.ttlSeconds = 600; // 10 min de TTL
         
-        setInterval(() => this._cleanupMemoryCache(), 60000);
+        const timer = setInterval(() => this._cleanupMemoryCache(), 60000);
+        if (typeof timer.unref === 'function') timer.unref();
     }
 
     _cleanupMemoryCache() {
@@ -25,13 +25,19 @@ class IdentityResolver {
                 this.memoryCache.delete(key);
             }
         }
+        while (this.memoryCache.size > this.maxSize) {
+            const oldestKey = this.memoryCache.keys().next().value;
+            this.memoryCache.delete(oldestKey);
+        }
     }
 
     async _getFromCache(key) {
-        const redis = getRedisClient();
-        if (redis && redis.status === 'ready') {
-            return await redis.get(key);
-        }
+        try {
+            const redis = getRedisClient();
+            if (redis && redis.status === 'ready') {
+                return await redis.get(key);
+            }
+        } catch {}
         
         const data = this.memoryCache.get(key);
         if (data && data.expiresAt > Date.now()) {
@@ -41,19 +47,42 @@ class IdentityResolver {
     }
 
     async _setToCache(key, value) {
-        const redis = getRedisClient();
-        if (redis && redis.status === 'ready') {
-            await redis.set(key, value, 'EX', this.ttlSeconds);
-        } else {
-            this.memoryCache.set(key, { value, expiresAt: Date.now() + (this.ttlSeconds * 1000) });
+        try {
+            const redis = getRedisClient();
+            if (redis && redis.status === 'ready') {
+                await redis.set(key, value, 'EX', this.ttlSeconds);
+                return;
+            }
+        } catch {}
+        if (this.memoryCache.size >= this.maxSize) {
+            this._cleanupMemoryCache();
         }
+        this.memoryCache.set(key, { value, expiresAt: Date.now() + (this.ttlSeconds * 1000) });
+    }
+
+    /**
+     * Registra imediatamente um mapeamento LID <-> PN conhecido (ex: remoteJidAlt / participantAlt),
+     * sobrescrevendo eventual cache negativo ('null_str') e persistindo via RPC link_identities.
+     */
+    async registerMapping(lidJid, phoneJid, companyId) {
+        if (!lidJid || !phoneJid || !companyId) return;
+        if (!lidJid.includes('@lid') || !phoneJid.includes('@s.whatsapp.net')) return;
+        const cacheKey = `lid_resolver:${companyId}:${lidJid}`;
+        await this._setToCache(cacheKey, phoneJid);
+        supabase.rpc('link_identities', {
+            p_lid: lidJid,
+            p_phone: phoneJid,
+            p_company_id: companyId
+        }).then(({ error }) => {
+            if (error) console.error("❌ [LID] RPC Error:", error.message);
+        }).catch(() => {});
     }
 
     /**
      * Resolve um JID. Se for um @lid, tenta achar o telefone verdadeiro (@s.whatsapp.net).
      * Se falhar, retorna o próprio LID. Em 100% dos casos ele usa o Cache antes de perturbar o Supabase.
      */
-    async resolveIdentity(jid, companyId) {
+    async resolveIdentity(jid, companyId, sock = null) {
         // Se já for um telefone real, retorna direto
         if (!jid || !jid.includes('@lid')) return jid;
 
@@ -69,16 +98,31 @@ class IdentityResolver {
         let resolvedJid = null;
 
         try {
-            // ── Camada 1: Hard Resolution via identity_map ──────────────
-            const { data: mapping } = await supabase
-                .from('identity_map')
-                .select('phone_jid')
-                .eq('lid_jid', jid)
-                .eq('company_id', companyId)
-                .maybeSingle();
+            // ── Camada 0: Baileys v7 nativo (signalRepository.lidMapping — 0ms, sem DB) ──
+            if (sock?.signalRepository?.lidMapping?.getPNForLID) {
+                try {
+                    const nativePn = await sock.signalRepository.lidMapping.getPNForLID(jid);
+                    if (nativePn && typeof nativePn === 'string') {
+                        const cleanDigits = nativePn.split('@')[0].split(':')[0].replace(/\D/g, '');
+                        if (cleanDigits.length >= 8 && cleanDigits.length <= 15) {
+                            resolvedJid = `${cleanDigits}@s.whatsapp.net`;
+                        }
+                    }
+                } catch {}
+            }
 
-            if (mapping?.phone_jid) {
-                resolvedJid = mapping.phone_jid;
+            // ── Camada 1: Hard Resolution via identity_map ──────────────
+            if (!resolvedJid) {
+                const { data: mapping } = await supabase
+                    .from('identity_map')
+                    .select('phone_jid')
+                    .eq('lid_jid', jid)
+                    .eq('company_id', companyId)
+                    .maybeSingle();
+
+                if (mapping?.phone_jid) {
+                    resolvedJid = mapping.phone_jid;
+                }
             }
 
 

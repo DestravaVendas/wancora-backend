@@ -17,24 +17,32 @@ const supabase = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_KEY
     auth: { persistSession: false }
 });
 
-// 🛡️ DEDUPLICAÇÃO DE MENSAGENS (ANTI-DUPLO-PROCESSAMENTO)
+// 🛡️ DEDUPLICAÇÃO DE MENSAGENS (ANTI-DUPLO-PROCESSAMENTO ATÔMICO)
 const processedMessages = new Set();
+const MAX_PROCESSED_MEM = 5000;
 const deduplicateMessage = async (msgId, companyId) => {
     const redis = getRedisClient();
     const key = `msg_proc:${companyId}:${msgId}`;
     
     if (redis && redis.status === 'ready') {
-        const exists = await redis.get(key);
-        if (exists) return true;
-        await redis.set(key, '1', 'EX', 300); // 5 minutos de cache
-        return false;
-    } else {
-        // Fallback em memória (LRU simples)
-        if (processedMessages.has(key)) return true;
-        processedMessages.add(key);
-        setTimeout(() => processedMessages.delete(key), 300000);
-        return false;
+        try {
+            // SET NX EX atômico: elimina TOCTOU entre mensagens simultâneas
+            const acquired = await redis.set(key, '1', 'EX', 300, 'NX');
+            return acquired !== 'OK';
+        } catch {
+            // Fallback seguro em memória se Redis oscilar
+        }
     }
+
+    if (processedMessages.has(key)) return true;
+    if (processedMessages.size >= MAX_PROCESSED_MEM) {
+        const oldest = processedMessages.values().next().value;
+        if (oldest) processedMessages.delete(oldest);
+    }
+    processedMessages.add(key);
+    const t = setTimeout(() => processedMessages.delete(key), 300000);
+    if (typeof t.unref === 'function') t.unref();
+    return false;
 };
 
 // --- 1. HANDLE NEW MESSAGE (UPSERT) ---
@@ -76,25 +84,18 @@ export const handleMessage = async (msg, sock, companyId, sessionId, isRealtime 
         let participantJid = isGroup && unwrapped.key.participant ? normalizeJid(unwrapped.key.participant) : null;
         
         // 🗺️ [BAILEYS v7 NATIVO] Aproveita remoteJidAlt / participantAlt (PN real em 0ms quando chega @lid)
+        // Usa registerMapping para invalidar eventual cache negativo ('null_str') e gravar via link_identities.
         const remoteJidAlt = unwrapped.key.remoteJidAlt ? normalizeJid(unwrapped.key.remoteJidAlt) : null;
         if (!isGroup && jid.includes('@lid') && remoteJidAlt?.includes('@s.whatsapp.net')) {
             const rawLid = jid;
             jid = remoteJidAlt;
-            supabase.from('identity_map').upsert({
-                lid_jid: rawLid,
-                phone_jid: remoteJidAlt,
-                company_id: companyId
-            }, { onConflict: 'lid_jid, company_id' }).then(() => {}).catch(() => {});
+            identityResolver.registerMapping(rawLid, remoteJidAlt, companyId).catch(() => {});
         }
         const participantAlt = unwrapped.key.participantAlt ? normalizeJid(unwrapped.key.participantAlt) : null;
         if (isGroup && participantJid?.includes('@lid') && participantAlt?.includes('@s.whatsapp.net')) {
             const rawPartLid = participantJid;
             participantJid = participantAlt;
-            supabase.from('identity_map').upsert({
-                lid_jid: rawPartLid,
-                phone_jid: participantAlt,
-                company_id: companyId
-            }, { onConflict: 'lid_jid, company_id' }).then(() => {}).catch(() => {});
+            identityResolver.registerMapping(rawPartLid, participantAlt, companyId).catch(() => {});
         }
         
         const fromMe = unwrapped.key.fromMe;
@@ -107,15 +108,18 @@ export const handleMessage = async (msg, sock, companyId, sessionId, isRealtime 
         if (!body && !isMedia && type !== 'stickerMessage') return;
 
         // =================================================================
-        // LID RESOLVER — PIPELINE CACHEADA (Redis/RAM)
+        // LID RESOLVER — PIPELINE CACHEADA (Baileys v7 + Redis/RAM + DB)
         // =================================================================
-        jid = await identityResolver.resolveIdentity(jid, companyId);
+        jid = await identityResolver.resolveIdentity(jid, companyId, sock);
+        if (isGroup && participantJid?.includes('@lid')) {
+            participantJid = await identityResolver.resolveIdentity(participantJid, companyId, sock);
+        }
 
         // Montagem do payload base da mensagem (sem tocar no Supabase ainda!)
         let normalizedType = type?.replace('Message', '') || 'unknown';
         let normalizedContent = body;
 
-        if (type === 'pollCreationMessage' || type === 'pollCreationMessageV3') {
+        if (type === 'pollCreationMessage' || type === 'pollCreationMessageV3' || type === 'pollCreationMessageV2') {
             const poll = unwrapped.message[type];
             const rawSecret = unwrapped.message?.messageContextInfo?.messageSecret || poll?.contextInfo?.messageSecret;
             const messageSecret = rawSecret ? Buffer.from(rawSecret).toString('base64') : undefined;
@@ -136,6 +140,16 @@ export const handleMessage = async (msg, sock, companyId, sessionId, isRealtime 
             normalizedContent = JSON.stringify({ displayName: contact.displayName, vcard: contact.vcard });
         }
 
+        const rawTs = unwrapped.messageTimestamp;
+        const tsSeconds = typeof rawTs === 'number'
+            ? rawTs
+            : (rawTs && typeof rawTs === 'object'
+                ? Number(typeof rawTs.toNumber === 'function' ? rawTs.toNumber() : (rawTs.low ?? Math.floor(Date.now() / 1000)))
+                : (Number(rawTs) || Math.floor(Date.now() / 1000)));
+        const validCreatedAt = Number.isFinite(tsSeconds) && tsSeconds > 0
+            ? new Date(tsSeconds * 1000)
+            : new Date();
+
         const baseMessageData = {
             company_id: companyId,
             session_id: sessionId,
@@ -146,7 +160,7 @@ export const handleMessage = async (msg, sock, companyId, sessionId, isRealtime 
             message_type: normalizedType,
             media_url: null,
             status: fromMe ? 'sent' : 'delivered',
-            created_at: new Date((unwrapped.messageTimestamp || Date.now() / 1000) * 1000),
+            created_at: validCreatedAt,
             participant: participantJid,
             lead_id: null,
             ai_processed: fromMe ? true : false
@@ -256,18 +270,31 @@ export const handleMessage = async (msg, sock, companyId, sessionId, isRealtime 
                             let blockedByWhitelist = false;
                             const listeningMode = companyAICfg?.aiConfig?.listening_mode || 'open';
 
+                            // Extrai texto citado (quotedMessage) para correspondência exata no LeadTracker quando chegar como @lid
+                            const rawQuotedMsg = unwrapped.message?.[type]?.contextInfo?.quotedMessage || null;
+                            const quotedContent = rawQuotedMsg ? getBody(rawQuotedMsg) : null;
+
                             if (!ignored && !pauseState.paused && listeningMode === 'whitelist_only') {
                                 const authPass = await aiStateStore.getLeadAuthorization(companyId, jid).catch(() => null);
                                 let isAuthorized = Boolean(authPass?.authorized);
                                 if (!isAuthorized) {
                                     // Fallback O(1) LeadTracker: garante liberação mesmo com Redis offline ou @lid
-                                    const tracked = await leadTracker.resolveFast(companyId, {
+                                    let tracked = await leadTracker.resolveFast(companyId, {
                                         jid: !jid.includes('@lid') ? jid : null,
                                         lid: jid.includes('@lid') ? jid : null,
                                         phone: !jid.includes('@lid') ? jid.split('@')[0].replace(/\D/g, '') : null,
                                         trackingCode
                                     });
-                                    if (tracked?.campaign_id || tracked?.agent_id) {
+                                    if (!tracked && jid.includes('@lid')) {
+                                        tracked = await leadTracker.resolveByMessageOrProfile(companyId, {
+                                            lid: jid,
+                                            pushName: pushName || null,
+                                            quotedText: quotedContent || null,
+                                            messageText: normalizedContent || null,
+                                            sessionId
+                                        }).catch(() => null);
+                                    }
+                                    if ((tracked?.campaign_id || tracked?.agent_id) && tracked?.ai_authorized !== false) {
                                         isAuthorized = true;
                                     }
                                 }
@@ -285,11 +312,12 @@ export const handleMessage = async (msg, sock, companyId, sessionId, isRealtime 
                                     mediaPipeline.transcribeAudioDirectToRedis(msgId, unwrapped, companyId, sock).catch(() => {});
                                 }
 
-                                // Dispara imediatamente direto no runtime ao vivo do Baileys (com tracking_code)
+                                // Dispara imediatamente direto no runtime ao vivo do Baileys (com tracking_code + quoted_content)
                                 enqueueAIAfterDebounce({
                                     ...baseMessageData,
                                     push_name: pushName || null,
-                                    tracking_code: trackingCode
+                                    tracking_code: trackingCode,
+                                    quoted_content: quotedContent || null
                                 });
                             }
                         }

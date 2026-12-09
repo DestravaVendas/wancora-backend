@@ -14,7 +14,8 @@ let guardianInterval = null;
 const checkBaileys = async () => {
     try {
         const response = await fetch(GITHUB_API_URL, {
-            headers: { "User-Agent": "Wancora-Guardian" }
+            headers: { "User-Agent": "Wancora-Guardian" },
+            signal: AbortSignal.timeout(10000)
         });
         
         if (!response.ok) return;
@@ -22,8 +23,6 @@ const checkBaileys = async () => {
         const data = await response.json();
         const latestVersion = data.tag_name;
         
-        // Exemplo simplificado de alerta se houver release novo
-        // Idealmente, comparar com a versão atual no package.json
         if (latestVersion) {
             await insertAlert(
                 'github',
@@ -38,9 +37,14 @@ const checkBaileys = async () => {
 };
 
 const checkGemini = async () => {
-    if (!process.env.GEMINI_API_KEY) return;
+    const geminiKey = process.env.GEMINI_API_KEY || process.env.API_KEY;
+    if (!geminiKey) return;
     try {
-        const response = await fetch(`${GEMINI_API_URL}?key=${process.env.GEMINI_API_KEY}`);
+        // Envia chave via header (nunca na query string para evitar vazamento em proxies/logs)
+        const response = await fetch(GEMINI_API_URL, {
+            headers: { 'x-goog-api-key': geminiKey },
+            signal: AbortSignal.timeout(10000)
+        });
         if (!response.ok) return;
 
         const data = await response.json();
@@ -98,6 +102,7 @@ export const startGuardianWorker = () => {
         checkBaileys();
         checkGemini();
     }, 1000 * 60 * 60 * 12);
+    if (typeof guardianInterval.unref === 'function') guardianInterval.unref();
 };
 
 export const stopGuardianWorker = () => {

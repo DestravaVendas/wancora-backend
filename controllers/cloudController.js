@@ -112,8 +112,11 @@ export const listRemoteFiles = async (req, res) => {
 };
 
 export const importDriveFiles = async (req, res) => {
-    const { files, currentFolderId } = req.body; 
+    const { files, currentFolderId } = req.body || {}; 
     const companyId = req.user.companyId;
+    if (!Array.isArray(files) || files.length === 0 || files.length > 200) {
+        return res.status(400).json({ error: "Lista de arquivos inválida (mín. 1, máx. 200)." });
+    }
     
     try {
         const count = await importFilesToCache(companyId, files, currentFolderId);
@@ -194,17 +197,23 @@ export const getQuota = async (req, res) => {
 };
 
 export const createNewFolder = async (req, res) => {
-    const { name, parentId } = req.body;
+    const { name, parentId } = req.body || {};
     const companyId = req.user.companyId;
+    if (typeof name !== 'string' || !name.trim() || name.trim().length > 200) {
+        return res.status(400).json({ error: "Nome da pasta inválido." });
+    }
     try {
-        const folder = await createFolder(companyId, name, parentId);
+        const folder = await createFolder(companyId, name.trim(), parentId);
         res.json({ success: true, folder });
     } catch (e) { res.status(500).json({ error: e.message }); }
 };
 
 export const deleteItems = async (req, res) => {
-    const { fileIds } = req.body;
+    const { fileIds } = req.body || {};
     const companyId = req.user.companyId;
+    if (!Array.isArray(fileIds) || fileIds.length === 0 || fileIds.length > 200) {
+        return res.status(400).json({ error: "Lista fileIds inválida." });
+    }
     try {
         await deleteFiles(companyId, fileIds);
         res.json({ success: true });
@@ -212,8 +221,11 @@ export const deleteItems = async (req, res) => {
 };
 
 export const removeImportedFiles = async (req, res) => {
-    const { fileIds } = req.body;
+    const { fileIds } = req.body || {};
     const companyId = req.user.companyId;
+    if (!Array.isArray(fileIds) || fileIds.length === 0 || fileIds.length > 200) {
+        return res.status(400).json({ error: "Lista fileIds inválida." });
+    }
     try {
         await removeFilesFromCache(companyId, fileIds);
         res.json({ success: true });
@@ -228,18 +240,34 @@ export const emptyTrashItems = async (req, res) => {
     } catch (e) { res.status(500).json({ error: e.message }); }
 };
 
+const MAX_WA_SEND_BYTES = 40 * 1024 * 1024; // 40MB anti-OOM
+
 export const sendFileToContact = async (req, res) => {
-    const { fileId, to, caption } = req.body;
+    const { fileId, to, caption } = req.body || {};
     const companyId = req.user.companyId;
     if (!fileId || !to) return res.status(400).json({ error: "FileId e Destinatário obrigatórios" });
 
+    let tempStoragePath = null;
     try {
         const sessionId = await getSessionId(companyId);
         if (!sessionId) return res.status(503).json({ error: "WhatsApp desconectado." });
 
-        const { stream, fileName, mimeType } = await getFileStream(companyId, fileId);
+        const { stream, fileName, mimeType, size } = await getFileStream(companyId, fileId);
+        if (Number(size || 0) > MAX_WA_SEND_BYTES) {
+            stream?.destroy?.();
+            return res.status(413).json({ error: "Arquivo excede o limite de 40MB para envio direto via WhatsApp." });
+        }
+
         const chunks = [];
-        for await (const chunk of stream) chunks.push(chunk);
+        let totalBytes = 0;
+        for await (const chunk of stream) {
+            totalBytes += chunk.length;
+            if (totalBytes > MAX_WA_SEND_BYTES) {
+                stream?.destroy?.();
+                return res.status(413).json({ error: "Arquivo excede o limite de 40MB para envio direto via WhatsApp." });
+            }
+            chunks.push(chunk);
+        }
         const buffer = Buffer.concat(chunks);
 
         let type = 'document';
@@ -258,9 +286,13 @@ export const sendFileToContact = async (req, res) => {
             origin: 'human_web'
         };
 
-        const tempName = `temp_${Date.now()}_${fileName}`;
-        await supabase.storage.from('chat-media').upload(`${companyId}/${tempName}`, buffer, { contentType: mimeType });
-        const { data: publicData } = supabase.storage.from('chat-media').getPublicUrl(`${companyId}/${tempName}`);
+        const safeFileName = String(fileName || 'arquivo').replace(/[^a-zA-Z0-9._-]/g, '_');
+        tempStoragePath = `${companyId}/temp_${Date.now()}_${safeFileName}`;
+        const { error: uploadErr } = await supabase.storage.from('chat-media').upload(tempStoragePath, buffer, { contentType: mimeType });
+        if (uploadErr) {
+            throw new Error(`Falha ao preparar mídia temporária: ${uploadErr.message}`);
+        }
+        const { data: publicData } = supabase.storage.from('chat-media').getPublicUrl(tempStoragePath);
         
         payload.url = publicData.publicUrl;
         await sendMessage(payload);
@@ -269,5 +301,9 @@ export const sendFileToContact = async (req, res) => {
     } catch (e) { 
         Logger.error('cloud', 'Erro Send File to WA', { error: e.message, stack: e.stack }, companyId);
         res.status(500).json({ error: e.message }); 
+    } finally {
+        if (tempStoragePath) {
+            supabase.storage.from('chat-media').remove([tempStoragePath]).catch(() => {});
+        }
     }
 };

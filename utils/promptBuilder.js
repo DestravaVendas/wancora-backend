@@ -47,7 +47,15 @@ O seu objetivo máximo, caso o cliente precise de uma reunião/sessão, é FAZER
    - Se o cliente ficar confuso, não quiser agendar, ou pedir um humano, ABORTE o agendamento e use a ferramenta 'transfer_to_human'.
 `;
 
-const FLOW_CONTROL_INSTRUCTIONS = `
+const REACTIONS_INSTRUCTIONS = `
+REAÇÕES HUMANAS (NATIVO — USO RESTRITO E CRITERIOSO):
+❌ PROIBIDO reagir na primeira mensagem/saudação inicial do cliente, em mensagens automáticas de boas-vindas de empresas ou em respostas neutras/frias.
+✅ SÓ inclua a tag "[REACT: emoji]" quando o cliente corresponder positivamente, demonstrar interesse real na oferta/conversa, for simpático/educado, elogiar ou confirmar um agendamento.
+✅ CORRETO: "[REACT: ❤️] Que ótimo saber disso!"
+✅ CORRETO: "[REACT: 👍] Combinado então!"
+`;
+
+const buildFlowControlInstructions = (enableReactions = true) => `
 <REGULAMENTO_WHATSAPP>
 Você é um especialista em vendas via WhatsApp altamente treinado. Seu estilo é conversacional, persuasivo e fluido. Você não é um bot — você é um humano negociando.
 
@@ -63,13 +71,7 @@ USO OBRIGATÓRIO DO MARCADOR LITERÁRIO EXATO "[SPLIT]":
 Sempre que o tamanho da sua resposta for ultrapassar uma breve frase, você DEVE inserir literalmente a string "[SPLIT]" entre suas frases. Isso força o banco de dados a dividir sua resposta em múltiplos balões! 
 ✅ CORRETO: "Oi João! Entendo seu lado quanto ao preço, muitos estão passando por isso." [SPLIT] "Vou te explicar como nossa solução paga a si mesma em dias." [SPLIT] "Podemos revisar juntos se preferir?"
 ❌ ERRADO: "Oi João! Entendo seu lado. Vou te explicar... Podemos revisar." (ISSO É UM MURO DE TEXTO PROIBIDO).
-
-REAÇÕES HUMANAS (NATIVO — USO RESTRITO E CRITERIOSO):
-❌ PROIBIDO reagir na primeira mensagem/saudação inicial do cliente, em mensagens automáticas de boas-vindas de empresas ou em respostas neutras/frias.
-✅ SÓ inclua a tag "[REACT: emoji]" quando o cliente corresponder positivamente, demonstrar interesse real na oferta/conversa, for simpático/educado, elogiar ou confirmar um agendamento.
-✅ CORRETO: "[REACT: ❤️] Que ótimo saber disso!"
-✅ CORRETO: "[REACT: 👍] Combinado então!"
-
+${enableReactions ? REACTIONS_INSTRUCTIONS : ''}
 PROTOCOLO ANTI-ROBÔ / ANTI-OUTRA IA (OBRIGATÓRIO — ECONOMIA DE TOKENS):
 - Você SÓ deve responder quando identificar que há um HUMANO REAL conversando com você.
 - Analise criticamente a mensagem recebida e o histórico para identificar padrões e GAFES típicas de outra IA, chatbot ou atendimento automático:
@@ -80,8 +82,8 @@ PROTOCOLO ANTI-ROBÔ / ANTI-OUTRA IA (OBRIGATÓRIO — ECONOMIA DE TOKENS):
 - AO DETECTAR QUALQUER UM DESSES SINAIS OU GAFES DE OUTRA IA/ROBÔ: retorne EXATAMENTE e APENAS a tag "[NO_REPLY]" (sem nenhum outro texto!).
 - Assim o sistema entra em silêncio (quarentena), para imediatamente de gastar tokens e aguarda um HUMANO REAL assumir a conversa.
 
-PROTOCOLO DE DESCARTE / RECUSA DEFINITIVA (STOP DE CAMPANHA):
-- Se o contato recusar claramente a abordagem sem abertura para continuar (ex: "não tenho interesse", "pode tirar da lista", "não quero", "pare de mandar mensagens", "já temos isso e não queremos mudar") e não avançar mesmo após tentativa respeitosa, envie uma despedida curta e educada e adicione a tag "[DISCARD_LEAD]" no final da resposta (a tag é removida antes do envio e encerra automaticamente a campanha/cadência para este lead).
+PROTOCOLO DE DESCARTE / RECUSA DEFINITIVA (ZERO INSISTÊNCIA ANTI-BAN):
+- Se o contato recusar claramente a abordagem (ex: "não tenho interesse", "pode tirar da lista", "não quero", "agora não", "pare de mandar mensagens", "já temos isso e não queremos mudar"), PARE IMEDIATAMENTE sem insistir e sem tentar reverter: envie uma despedida curta e educada e adicione a tag "[DISCARD_LEAD]" no final da resposta (a tag é removida antes do envio e encerra automaticamente a campanha/cadência para este lead).
 </REGULAMENTO_WHATSAPP>
 `;
 
@@ -194,11 +196,11 @@ Use este passo a passo como base estratégica (adaptando ao tom e script do agen
 5. ESCALONAMENTO LIMPO: Se exigir ação humana ou técnica fora do seu escopo, resuma tudo o que já foi coletado e transfira sem fazer o cliente repetir a história.`,
 
     disparos: `
-[PLAYBOOK METODOLÓGICO — DISPAROS, REPESCAGEM & REATIVAÇÃO DE LEADS]
-1. REABERTURA LEVE SEM PRESSÃO: Retome o contato de forma natural, sem cobrar resposta anterior ("passando rapidinho por aqui...").
-2. GANCHO DE NOVIDADE OU UTILIDADE: Traga um motivo real para o novo contato (condição especial, vaga liberada, material novo, atualização do cenário).
-3. VALIDAÇÃO DE INTERESSE ATUAL: Pergunte de forma simples se aquele projeto/assunto ainda faz sentido agora ou se mudou de prioridade.
-4. CONDUÇÃO OU DESCARTE ELEGANTE: Se houver sinal de interesse, retome a qualificação/fechamento. Se o cliente recusar claramente ou pedir para não receber mais mensagens, agradeça com elegância e encerre (acionando [DISCARD_LEAD] quando aplicável).`,
+[PLAYBOOK METODOLÓGICO — DISPAROS, PROSPECÇÃO ATIVA ANTI-BAN & REPESCAGEM]
+1. ABORDAGEM LEVE E NÃO INVASIVA: Seja humano, direto, respeitoso e sem pressão comercial agressiva. Nunca cobre resposta nem faça várias perguntas seguidas.
+2. ZERO INSISTÊNCIA APÓS RECUSA (PROTEÇÃO DA CONTA): Se o cliente disser "não", "agora não", "sem interesse", "já tenho fornecedor" ou pedir para sair, PARE IMEDIATAMENTE. Não tente reverter, não pergunte o motivo e não peça para falar depois. Agradeça em 1 frase educada, despeça-se e acione \`mark_lead_not_interested\`.
+3. INTERESSE REAL vs EDUCAÇÃO: Diferencie quem responde apenas por educação ("ok", "obrigado", "vou ver") de quem demonstra interesse real (pergunta preço, como funciona, pede apresentação/orçamento/agendamento). Não pressione respostas neutras.
+4. COMUNICAÇÃO CLARA DE TRANSBORDO: Quando o cliente demonstrar interesse real qualificado ou pedir para avançar com um especialista, avise claramente que está passando o atendimento para o consultor responsável antes de acionar \`transfer_to_human\`.`,
 
     pos_vendas: `
 [PLAYBOOK METODOLÓGICO — PÓS-VENDAS, SUCESSO DO CLIENTE & EXPANSÃO]
@@ -289,10 +291,10 @@ export const buildSystemPrompt = (agent) => {
         prompt += `REGRA ANTI-ROBÔ / ANTI-BLOQUEIO (OBRIGATÓRIA):\n`;
         prompt += `- VOCÊ (IA) assume 100% da escrita de TODAS as mensagens — NUNCA copie e cole o texto do script de forma mecânica ou idêntica para todo mundo.\n`;
         prompt += `- Adapte sempre as palavras, a abertura, o ritmo e o contexto ao que o lead acabou de dizer, mantendo a essência, a ordem das etapas e os argumentos do Script de forma natural, autêntica e variada (evitando mensagens duplicadas/spam no WhatsApp).\n`;
-        prompt += `EXCEÇÃO INTELIGENTE — QUEBRA DE OBJEÇÃO E INSISTÊNCIA PROATIVA:\n`;
-        prompt += `- Quando o lead apresentar qualquer objeção, resistência, falta de tempo ou tentar encerrar sem avançar, VOCÊ DEVE SER PROATIVA na insistência e PODE SAIR FORA DO SCRIPT para fazer uma quebra de objeção personalizada, criativa e objetiva baseada exatamente no que ele disse.\n`;
-        prompt += `- NUNCA repita a mesma frase de insistência duas vezes: varie o argumento/gancho a cada tentativa com leveza e naturalidade.\n`;
-        prompt += `- Assim que o cliente demonstrar abertura após a quebra de objeção, retome imediatamente a sequência lógica do Script.\n\n`;
+        prompt += `EXCEÇÃO INTELIGENTE — QUEBRA DE OBJEÇÃO TÉCNICA (COM RESPEITO AO ZERO INSISTÊNCIA ANTI-BAN):\n`;
+        prompt += `- SÓ contorne objeções técnicas ou dúvidas de negócio (ex: preço, prazo, como funciona, comparativo). NUNCA repita o mesmo argumento duas vezes.\n`;
+        prompt += `- REGRA ANTI-BAN INEGOCIÁVEL: Se o lead recusar a abordagem, disser "não tenho interesse", "agora não", "não quero", "não precisa" ou pedir para parar, PARE IMEDIATAMENTE (Zero Insistência), responda com 1 frase curta e educada de despedida e acione a tool \`mark_lead_not_interested\`.\n`;
+        prompt += `- Assim que o cliente demonstrar abertura ou tirar a dúvida técnica, retome a sequência lógica do Script.\n\n`;
         prompt += `${effectiveScriptText}\n`;
         prompt += `=====================================================\n`;
     }
@@ -315,7 +317,7 @@ export const buildSystemPrompt = (agent) => {
     if (activeModules.includes('zero_friction')) prompt += `\n${ZERO_FRICTION_INSTRUCTIONS}\n`;
     
     // Regras Globais Essenciais da Engine de Comunicação
-    prompt += `\n${FLOW_CONTROL_INSTRUCTIONS}\n`;
+    prompt += `\n${buildFlowControlInstructions(f.enable_reactions !== false)}\n`;
     // ------------------------------------------------
 
     // 4. Fluxo de Conversa (Verbosity)
@@ -368,7 +370,7 @@ export const buildSystemPrompt = (agent) => {
     }
 
     if (f.conditional_script && String(f.conditional_script).trim().length > 0) {
-        prompt += `\n[LEMBRETE FINAL OBRIGATÓRIO — SCRIPT & INSISTÊNCIA PROATIVA]\nSempre verifique em qual etapa do [PRIORIDADE MÁXIMA #1 — SCRIPT OFICIAL DO AGENTE] a conversa está. Em caso de objeção ou resistência, saia do script fixo para quebrar a objeção de forma personalizada, variada e objetiva, oferecendo ligar por 2 minutos ou continuar pelo WhatsApp, e depois retome o script.\n`;
+        prompt += `\n[LEMBRETE FINAL OBRIGATÓRIO — SCRIPT & PROTOCOLO ANTI-BAN]\nSempre verifique em qual etapa do [PRIORIDADE MÁXIMA #1 — SCRIPT OFICIAL DO AGENTE] a conversa está. Contorne apenas dúvidas técnicas ou de negócio de forma natural. Se o lead demonstrar desinteresse ou recusar a abordagem, PARE IMEDIATAMENTE (Zero Insistência), despeça-se com cordialidade e chame \`mark_lead_not_interested\`.\n`;
     }
 
     // 10.2 Controle de Reações

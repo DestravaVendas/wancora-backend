@@ -11,6 +11,7 @@ import { Logger } from '../utils/logger.js';
 import { computeNextRunAt } from '../utils/recurrenceHelper.js';
 import { campaignQueue } from './campaignQueue.js';
 import { enrollLeadInFlow } from '../services/flow/flowExecutionEngine.js';
+import { campaignOptoutService } from '../services/campaigns/campaignOptoutService.js';
 
 const supabase = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_KEY, {
     auth: { persistSession: false }
@@ -30,7 +31,8 @@ const runRecurrenceCheck = async () => {
             .from('campaigns')
             .select('*')
             .lte('next_run_at', now.toISOString())
-            .not('status', 'in', '("cancelled","paused","processing")')
+            .not('status', 'in', '("cancelled","stopped","paused","processing")')
+            .neq('ai_active', false)
             .limit(20);
 
         if (error) {
@@ -71,6 +73,17 @@ const runRecurrenceCheck = async () => {
                 .select('id, lead_id, phone, lead_name, variables, leads(id, name, phone, tags)')
                 .eq('campaign_id', camp.id);
 
+            const { data: optoutRows } = await supabase
+                .from('campaign_optouts')
+                .select('phone, campaign_id')
+                .eq('company_id', camp.company_id)
+                .eq('status', 'opted_out');
+            const optedOutPhones = new Set();
+            for (const o of (optoutRows || [])) {
+                if (o.campaign_id && o.campaign_id !== camp.id) continue;
+                for (const v of campaignOptoutService.normalizePhoneVariants(o.phone)) optedOutPhones.add(v);
+            }
+
             const eligible = (campLeads || [])
                 .map(row => {
                     const ld = Array.isArray(row.leads) ? row.leads[0] : row.leads;
@@ -83,7 +96,7 @@ const runRecurrenceCheck = async () => {
                         tags: Array.isArray(ld?.tags) ? ld.tags : []
                     };
                 })
-                .filter(r => r.phone.length >= 10 && !r.tags.includes('DESCARTADO_IA') && !r.tags.includes('OPT_OUT'));
+                .filter(r => r.phone.length >= 10 && !r.tags.includes('DESCARTADO_IA') && !r.tags.includes('OPT_OUT') && !optedOutPhones.has(r.phone));
 
             if (eligible.length === 0) continue;
 
@@ -157,6 +170,7 @@ const runRecurrenceCheck = async () => {
             .from('campaign_flows')
             .select('*')
             .eq('status', 'active')
+            .neq('ai_active', false)
             .lte('next_run_at', now.toISOString())
             .limit(15);
 
@@ -164,11 +178,27 @@ const runRecurrenceCheck = async () => {
             for (const flow of dueFlows) {
                 const recCfg = flow.recurrence_config;
                 if (!recCfg || recCfg.enabled !== true) {
-                    await supabase.from('campaign_flows').update({ next_run_at: null }).eq('id', flow.id);
+                    await supabase.from('campaign_flows').update({ next_run_at: null }).eq('id', flow.id).eq('company_id', flow.company_id);
                     continue;
                 }
 
                 const nextRun = computeNextRunAt(recCfg, now);
+
+                // Claim atômico de next_run_at ANTES de inscrever leads (elimina duplo disparo concorrente)
+                const { data: claimedFlow, error: claimErr } = await supabase
+                    .from('campaign_flows')
+                    .update({
+                        last_run_at: now.toISOString(),
+                        next_run_at: nextRun ? nextRun.toISOString() : null
+                    })
+                    .eq('id', flow.id)
+                    .eq('company_id', flow.company_id)
+                    .eq('next_run_at', flow.next_run_at)
+                    .select('id')
+                    .maybeSingle();
+
+                if (claimErr || !claimedFlow) continue;
+
                 const triggerNode = (Array.isArray(flow.nodes) ? flow.nodes : []).find(n => n?.type === 'trigger');
                 const targetTags = Array.isArray(triggerNode?.data?.target_tags) ? triggerNode.data.target_tags : [];
                 const stageId = triggerNode?.data?.stage_id || null;
@@ -183,10 +213,23 @@ const runRecurrenceCheck = async () => {
                 if (stageId) lq = lq.eq('pipeline_stage_id', stageId);
                 else if (targetTags.length > 0) lq = lq.overlaps('tags', targetTags);
 
+                const { data: flowOptRows } = await supabase
+                    .from('campaign_optouts')
+                    .select('phone, flow_id, campaign_id')
+                    .eq('company_id', flow.company_id)
+                    .eq('status', 'opted_out');
+                const flowOptedOut = new Set();
+                for (const o of (flowOptRows || [])) {
+                    const isGlobal = !o.flow_id && !o.campaign_id;
+                    if (!isGlobal && o.flow_id !== flow.id) continue;
+                    for (const v of campaignOptoutService.normalizePhoneVariants(o.phone)) flowOptedOut.add(v);
+                }
+
                 const { data: flowLeads } = await lq.limit(500);
                 const eligibleLeads = (flowLeads || []).filter(ld => {
                     const tags = Array.isArray(ld.tags) ? ld.tags : [];
-                    return ld.phone && !tags.includes('DESCARTADO_IA') && !tags.includes('OPT_OUT');
+                    const cleanP = String(ld.phone || '').replace(/\D/g, '');
+                    return cleanP.length >= 10 && !tags.includes('DESCARTADO_IA') && !tags.includes('OPT_OUT') && !flowOptedOut.has(cleanP);
                 });
 
                 let enrolled = 0;
@@ -196,14 +239,6 @@ const runRecurrenceCheck = async () => {
                         enrolled++;
                     } catch {}
                 }
-
-                await supabase
-                    .from('campaign_flows')
-                    .update({
-                        last_run_at: now.toISOString(),
-                        next_run_at: nextRun ? nextRun.toISOString() : null
-                    })
-                    .eq('id', flow.id);
 
                 console.log(`🔁 [RECURRENCE FLOW] Fluxo "${flow.name}" disparado para ${enrolled} leads. Próxima: ${nextRun ? nextRun.toISOString() : 'nenhuma'}`);
             }

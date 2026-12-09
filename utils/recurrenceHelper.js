@@ -61,6 +61,23 @@ const getZonedParts = (date, timezone = 'America/Sao_Paulo') => {
     };
 };
 
+const resolveSafeTimezone = (tz) => {
+    const candidate = typeof tz === 'string' && tz.trim() ? tz.trim() : 'America/Sao_Paulo';
+    try {
+        new Intl.DateTimeFormat('en-US', { timeZone: candidate });
+        return candidate;
+    } catch {
+        return 'America/Sao_Paulo';
+    }
+};
+
+const isValidCalendarDate = (year, month, day) => {
+    if (!Number.isInteger(year) || !Number.isInteger(month) || !Number.isInteger(day)) return false;
+    if (month < 1 || month > 12 || day < 1 || day > 31) return false;
+    const probe = new Date(Date.UTC(year, month - 1, day));
+    return probe.getUTCFullYear() === year && (probe.getUTCMonth() + 1) === month && probe.getUTCDate() === day;
+};
+
 /**
  * Calcula o próximo `Date` (UTC) para disparo recorrente estritamente após `fromDate`.
  * Retorna `null` se desativado ou se não houver mais datas futuras.
@@ -68,16 +85,26 @@ const getZonedParts = (date, timezone = 'America/Sao_Paulo') => {
 export const computeNextRunAt = (recurrenceConfig, fromDate = new Date()) => {
     if (!recurrenceConfig || recurrenceConfig.enabled !== true) return null;
 
+    const safeFrom = fromDate instanceof Date && Number.isFinite(fromDate.getTime())
+        ? fromDate
+        : new Date();
     const mode = recurrenceConfig.mode || 'monthly_days';
-    const timezone = recurrenceConfig.timezone || 'America/Sao_Paulo';
+    const timezone = resolveSafeTimezone(recurrenceConfig.timezone);
     const { hour, minute } = parseTimeParts(recurrenceConfig.time || '09:00');
-    const minTs = fromDate.getTime() + 60 * 1000; // Pelo menos 1 min no futuro
+    const minTs = safeFrom.getTime() + 60 * 1000; // Pelo menos 1 min no futuro
 
     if (mode === 'interval_days') {
         const intervalDays = Math.max(1, Math.min(365, parseInt(recurrenceConfig.interval_days, 10) || 30));
-        const base = new Date(fromDate.getTime() + intervalDays * 24 * 60 * 60 * 1000);
-        const zp = getZonedParts(base, timezone);
-        return zonedDateToUtc(zp.year, zp.month, zp.day, hour, minute, timezone);
+        let base = new Date(safeFrom.getTime() + intervalDays * 24 * 60 * 60 * 1000);
+        let zp = getZonedParts(base, timezone);
+        let candidate = zonedDateToUtc(zp.year, zp.month, zp.day, hour, minute, timezone);
+        // Garante que nunca retorne timestamp no passado caso o horário configurado seja anterior à hora atual
+        if (candidate.getTime() <= minTs) {
+            base = new Date(base.getTime() + 24 * 60 * 60 * 1000);
+            zp = getZonedParts(base, timezone);
+            candidate = zonedDateToUtc(zp.year, zp.month, zp.day, hour, minute, timezone);
+        }
+        return candidate;
     }
 
     if (mode === 'custom_dates') {
@@ -89,6 +116,7 @@ export const computeNextRunAt = (recurrenceConfig, fromDate = new Date()) => {
             : [];
         for (const d of dates) {
             const [y, m, day] = d.split('-').map(n => parseInt(n, 10));
+            if (!isValidCalendarDate(y, m, day)) continue;
             const candidate = zonedDateToUtc(y, m, day, hour, minute, timezone);
             if (candidate.getTime() > minTs) return candidate;
         }
@@ -99,7 +127,7 @@ export const computeNextRunAt = (recurrenceConfig, fromDate = new Date()) => {
         const allowedDays = Array.isArray(recurrenceConfig.days_of_week) && recurrenceConfig.days_of_week.length > 0
             ? recurrenceConfig.days_of_week.map(Number)
             : [1]; // Segunda por padrão
-        const zpNow = getZonedParts(fromDate, timezone);
+        const zpNow = getZonedParts(safeFrom, timezone);
         for (let offset = 0; offset <= 14; offset++) {
             const probe = new Date(Date.UTC(zpNow.year, zpNow.month - 1, zpNow.day + offset, 12, 0, 0));
             const zp = getZonedParts(probe, timezone);
@@ -115,7 +143,7 @@ export const computeNextRunAt = (recurrenceConfig, fromDate = new Date()) => {
         ? Array.from(new Set(recurrenceConfig.days_of_month.map(n => Math.max(1, Math.min(31, parseInt(n, 10) || 1))))).sort((a, b) => a - b)
         : [1];
 
-    const zpNow = getZonedParts(fromDate, timezone);
+    const zpNow = getZonedParts(safeFrom, timezone);
     for (let monthOffset = 0; monthOffset <= 12; monthOffset++) {
         const totalMonths = (zpNow.month - 1) + monthOffset;
         const targetYear = zpNow.year + Math.floor(totalMonths / 12);

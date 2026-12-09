@@ -97,10 +97,11 @@ const MAX_DRIVE_IMPORT_ITEMS = 500;
 
 const fetchChildrenRecursively = async (drive, folderId, dbRecords, companyId, depth = 0) => {
     if (depth >= MAX_DRIVE_RECURSION_DEPTH || dbRecords.length >= MAX_DRIVE_IMPORT_ITEMS) return;
+    const safeFolderId = assertSafeDriveId(folderId);
     let pageToken = null;
     do {
         if (dbRecords.length >= MAX_DRIVE_IMPORT_ITEMS) break;
-        const q = `'${folderId}' in parents and trashed = false`;
+        const q = `'${safeFolderId}' in parents and trashed = false`;
         const res = await drive.files.list({
             q,
             fields: 'nextPageToken, files(id, name, mimeType, webViewLink, thumbnailLink, size, createdTime)',
@@ -123,7 +124,7 @@ const fetchChildrenRecursively = async (drive, folderId, dbRecords, companyId, d
                 web_view_link: file.webViewLink,
                 thumbnail_link: file.thumbnailLink || null,
                 size: file.size ? parseInt(file.size) : 0,
-                parent_id: folderId, // Define o pai como a pasta atual
+                parent_id: safeFolderId, // Define o pai como a pasta atual
                 is_folder: isFolder,
                 created_at: file.createdTime || new Date(),
                 updated_at: new Date()
@@ -145,19 +146,20 @@ export const importFilesToCache = async (companyId, files, targetParentId = null
     const drive = google.drive({ version: 'v3', auth });
 
     // Resolve o parent_id para o banco de dados (Pasta onde o usuário está "soltando" a importação)
-    const dbParentId = (targetParentId === 'null' || !targetParentId) ? null : targetParentId;
+    const dbParentId = (targetParentId === 'null' || !targetParentId) ? null : assertSafeDriveId(targetParentId);
 
     const recordsToInsert = [];
 
     // 1. Processa os arquivos/pastas raiz da seleção
     for (const file of files) {
         try {
+            const safeFileId = assertSafeDriveId(file?.id);
             const isFolder = file.mimeType === 'application/vnd.google-apps.folder';
 
             // Adiciona o item selecionado
             recordsToInsert.push({
                 company_id: companyId,
-                google_id: file.id, // ID Original
+                google_id: safeFileId, // ID Original validado
                 name: file.name,
                 mime_type: file.mimeType,
                 web_view_link: file.webViewLink,
@@ -171,7 +173,7 @@ export const importFilesToCache = async (companyId, files, targetParentId = null
 
             // Se for pasta, busca todo o conteúdo interno recursivamente
             if (isFolder) {
-                await fetchChildrenRecursively(drive, file.id, recordsToInsert, companyId);
+                await fetchChildrenRecursively(drive, safeFileId, recordsToInsert, companyId);
             }
 
         } catch (e) {
@@ -310,44 +312,77 @@ export const syncDriveFiles = async (companyId, folderId = null, isTrash = false
 
         return safeFiles;
     }
-    return []; 
+
+    // Reconciliação real do cache: remove do drive_cache itens que foram apagados/movidos à lixeira no Google Drive
+    const auth = await getAuthenticatedClient(companyId);
+    const drive = google.drive({ version: 'v3', auth });
+
+    let cacheQuery = supabase.from('drive_cache').select('id, google_id').eq('company_id', companyId).limit(200);
+    if (folderId && folderId !== 'null') {
+        cacheQuery = cacheQuery.eq('parent_id', assertSafeDriveId(folderId));
+    } else {
+        cacheQuery = cacheQuery.is('parent_id', null);
+    }
+
+    const { data: cachedItems } = await cacheQuery;
+    if (!cachedItems || cachedItems.length === 0) return [];
+
+    const ghostIds = [];
+    for (const item of cachedItems) {
+        try {
+            const meta = await drive.files.get({ fileId: item.google_id, fields: 'id, trashed' });
+            if (meta.data?.trashed) ghostIds.push(item.google_id);
+        } catch (err) {
+            const code = err?.code || err?.response?.status;
+            if (code === 404 || code === 410) {
+                ghostIds.push(item.google_id);
+            }
+        }
+    }
+
+    if (ghostIds.length > 0) {
+        await supabase.from('drive_cache')
+            .delete()
+            .eq('company_id', companyId)
+            .in('google_id', ghostIds);
+    }
+
+    return cachedItems.filter(i => !ghostIds.includes(i.google_id));
 };
 
 export const uploadFile = async (companyId, buffer, fileName, mimeType, folderId = null) => {
     const auth = await getAuthenticatedClient(companyId);
     const drive = google.drive({ version: 'v3', auth });
 
-    const stream = new Readable();
-    stream.push(buffer);
-    stream.push(null);
-
+    const safeFolderId = folderId ? assertSafeDriveId(folderId) : null;
     const fileMetadata = {
         name: fileName,
-        parents: folderId ? [folderId] : []
+        parents: safeFolderId ? [safeFolderId] : []
     };
 
-    const media = {
+    // Cria nova Readable stream a cada tentativa (evita stream drenado no retry!)
+    const buildMedia = () => ({
         mimeType: mimeType,
-        body: stream
-    };
+        body: Readable.from(buffer)
+    });
 
     let res;
     try {
         res = await drive.files.create({
             resource: fileMetadata,
-            media: media,
+            media: buildMedia(),
             fields: 'id, name, webViewLink, mimeType, thumbnailLink, size, createdTime'
         });
     } catch (e) {
         delete fileMetadata.parents;
         res = await drive.files.create({
             resource: fileMetadata,
-            media: media,
+            media: buildMedia(),
             fields: 'id, name, webViewLink, mimeType, thumbnailLink, size, createdTime'
         });
     }
     
-    await supabase.from('drive_cache').insert({
+    const { error: cacheErr } = await supabase.from('drive_cache').insert({
         company_id: companyId,
         google_id: res.data.id,
         name: res.data.name,
@@ -355,11 +390,14 @@ export const uploadFile = async (companyId, buffer, fileName, mimeType, folderId
         web_view_link: res.data.webViewLink,
         thumbnail_link: res.data.thumbnailLink,
         size: res.data.size ? parseInt(res.data.size) : 0,
-        parent_id: folderId,
+        parent_id: safeFolderId,
         is_folder: false,
         created_at: res.data.createdTime || new Date(),
         updated_at: new Date()
     });
+    if (cacheErr) {
+        console.error('⚠️ [DRIVE] Erro ao salvar arquivo no drive_cache:', cacheErr.message);
+    }
 
     return res.data;
 };

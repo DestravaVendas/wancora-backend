@@ -2,6 +2,19 @@ import { GoogleGenAI } from "@google/genai";
 import { aiStateStore } from "./aiStateStore.js";
 
 const aiClientCache = new Map();
+const MAX_AI_CLIENT_CACHE = 100;
+const TRANSCRIBE_TIMEOUT_MS = 25000;
+
+const withTimeout = (promise, ms) => {
+    let timer;
+    return Promise.race([
+        promise,
+        new Promise((_, reject) => {
+            timer = setTimeout(() => reject(new Error(`Timeout Gemini (${ms}ms)`)), ms);
+            if (typeof timer.unref === 'function') timer.unref();
+        })
+    ]).finally(() => clearTimeout(timer));
+};
 
 const getAIClient = async (companyId) => {
     let apiKey = (process.env.GEMINI_API_KEY || process.env.API_KEY || '').trim();
@@ -15,6 +28,10 @@ const getAIClient = async (companyId) => {
 
     if (!apiKey) return null;
     if (!aiClientCache.has(apiKey)) {
+        if (aiClientCache.size >= MAX_AI_CLIENT_CACHE) {
+            const oldestKey = aiClientCache.keys().next().value;
+            if (oldestKey) aiClientCache.delete(oldestKey);
+        }
         aiClientCache.set(apiKey, new GoogleGenAI({ apiKey }));
     }
     return aiClientCache.get(apiKey);
@@ -36,7 +53,7 @@ export const transcribeAudio = async (audioBuffer, mimeType, companyId) => {
 
     for (let attempt = 0; attempt < models.length; attempt++) {
         try {
-            const response = await ai.models.generateContent({
+            const response = await withTimeout(ai.models.generateContent({
                 model: models[attempt],
                 contents: [
                     { text: "Transcreva este áudio exatamente como foi dito. Se for apenas ruído ou silêncio, retorne [Inaudível]. Apenas o texto, sem formatação." },
@@ -48,7 +65,7 @@ export const transcribeAudio = async (audioBuffer, mimeType, companyId) => {
                     }
                 ],
                 config: { temperature: 0.2 }
-            });
+            }), TRANSCRIBE_TIMEOUT_MS);
             const parts = response?.candidates?.[0]?.content?.parts || [];
             const extracted = parts
                 .map(p => (typeof p?.text === 'string' ? p.text : (typeof p?.audioTranscription?.text === 'string' ? p.audioTranscription.text : '')))

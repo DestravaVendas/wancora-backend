@@ -3,7 +3,19 @@ import { callFallbackLLM } from './llmFallback.js';
 
 const SUMMARY_MODEL = 'gemini-3.5-flash-lite';
 const FALLBACK_MODEL = 'gemini-3.1-flash-lite';
+const SUMMARY_TIMEOUT_MS = 20000;
 let lastMemoryWarnLog = 0;
+
+const withTimeout = (promise, ms) => {
+    let timer;
+    return Promise.race([
+        promise,
+        new Promise((_, reject) => {
+            timer = setTimeout(() => reject(new Error(`Timeout Gemini Memory (${ms}ms)`)), ms);
+            if (typeof timer.unref === 'function') timer.unref();
+        })
+    ]).finally(() => clearTimeout(timer));
+};
 
 /**
  * Atualiza de forma assíncrona (fire-and-forget) o resumo ultracurto do lead
@@ -36,19 +48,19 @@ export const updateLeadMemoryAsync = (aiClient, {
 
         let rawText = null;
         try {
-            const res = await aiClient.models.generateContent({
+            const res = await withTimeout(aiClient.models.generateContent({
                 model: SUMMARY_MODEL,
                 contents: [{ role: 'user', parts: [{ text: prompt }] }],
                 config: { temperature: 0.2, maxOutputTokens: 200 }
-            });
+            }), SUMMARY_TIMEOUT_MS);
             rawText = res?.text;
         } catch {
             try {
-                const res = await aiClient.models.generateContent({
+                const res = await withTimeout(aiClient.models.generateContent({
                     model: FALLBACK_MODEL,
                     contents: [{ role: 'user', parts: [{ text: prompt }] }],
                     config: { temperature: 0.2, maxOutputTokens: 200 }
-                });
+                }), SUMMARY_TIMEOUT_MS);
                 rawText = res?.text;
             } catch (fallbackErr) {
                 // 🛡️ CAMADA 3: Tenta provedor OpenAI-compatible antes de adiar o resumo

@@ -8,7 +8,8 @@ import { Logger } from '../utils/logger.js';
 // O trabalho pesado de envio é feito pelo 'agendaWorker.js' que roda a cada minuto.
 
 export const sendAppointmentConfirmation = async (req, res) => {
-  const { appointmentId, companyId } = req.body;
+  const { appointmentId } = req.body || {};
+  const companyId = req.user?.companyId || req.body?.companyId;
   const TRACE_ID = `APP-${appointmentId?.slice(0,4)}`;
 
   try {
@@ -18,6 +19,9 @@ export const sendAppointmentConfirmation = async (req, res) => {
 
     if (!appointmentId || !companyId) {
         return res.status(400).json({ error: "Dados incompletos." });
+    }
+    if (req.user?.companyId && req.body?.companyId && req.body.companyId !== req.user.companyId) {
+        return res.status(403).json({ error: "Organização não autorizada." });
     }
 
     // Retorna sucesso imediato para a UI não ficar travada esperando o WhatsApp

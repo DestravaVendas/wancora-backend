@@ -7,28 +7,34 @@ import { getSessionId } from '../controllers/whatsappController.js';
 import { updateCampaignStats } from '../services/crm/sync.js';
 import { aiStateStore } from '../services/ai/aiStateStore.js';
 import { leadTracker } from '../services/tracking/leadTracker.js';
+import { campaignOptoutService } from '../services/campaigns/campaignOptoutService.js';
 import { campaignQueue } from './campaignQueue.js';
 import { renderCampaignMessage } from '../controllers/campaignController.js';
 import { formatTinyInstruction } from '../utils/tinyFont.js';
 import { delay } from 'baileys';
 
-// Conexão Redis para o Worker (suporte rediss:// TLS)
+// Conexão Redis para o Worker (suporte rediss:// TLS — só instancia se REDIS_URL existir)
 const redisUrl = process.env.REDIS_URL;
-const redisOpts = { maxRetriesPerRequest: null };
-if (redisUrl && redisUrl.startsWith('rediss://')) {
-    redisOpts.tls = { rejectUnauthorized: false };
-}
-const connection = new IORedis(redisUrl, redisOpts);
-
-// Rate-limit de logs de erro de conexão Redis (máx 1x a cada 30s para evitar flood no Render)
-let lastCampaignRedisErrLog = 0;
-connection.on('error', (err) => {
-    const now = Date.now();
-    if (now - lastCampaignRedisErrLog > 30000) {
-        lastCampaignRedisErrLog = now;
-        console.error(`[CRITICAL] [CAMPAIGN WORKER REDIS] Falha na conexão Redis: ${err?.message || err}`);
+let connection = null;
+if (redisUrl) {
+    const redisOpts = { maxRetriesPerRequest: null };
+    if (redisUrl.startsWith('rediss://')) {
+        redisOpts.tls = { rejectUnauthorized: false };
     }
-});
+    connection = new IORedis(redisUrl, redisOpts);
+
+    // Rate-limit de logs de erro de conexão Redis (máx 1x a cada 30s para evitar flood no Render)
+    let lastCampaignRedisErrLog = 0;
+    connection.on('error', (err) => {
+        const now = Date.now();
+        if (now - lastCampaignRedisErrLog > 30000) {
+            lastCampaignRedisErrLog = now;
+            console.error(`[CRITICAL] [CAMPAIGN WORKER REDIS] Falha na conexão Redis: ${err?.message || err}`);
+        }
+    });
+} else {
+    console.warn('⚠️ [CAMPAIGN WORKER] REDIS_URL não definida. Worker de campanhas em espera.');
+}
 
 // Cliente Supabase Service Role
 const supabase = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_KEY, {
@@ -106,7 +112,7 @@ const personalizeWithAI = async (companyId, baseMessage, aiCfg) => {
 };
 
 // O Worker processa os jobs da fila 'campaign-sender' (1 por vez para anti-ban rigoroso)
-const worker = new Worker('campaign-sender', async (job) => {
+const worker = connection ? new Worker('campaign-sender', async (job) => {
     const {
         campaignId,
         campaignLeadRowId,
@@ -129,13 +135,36 @@ const worker = new Worker('campaign-sender', async (job) => {
         // 1. Obter estado atual da Campanha
         const { data: campaign } = await supabase
             .from('campaigns')
-            .select('status, execution_mode, warmup_config, stats, enable_ai_followup, followup_agent_id, ai_window_days, cadence_config')
+            .select('status, ai_active, execution_mode, warmup_config, stats, enable_ai_followup, followup_agent_id, ai_window_days, cadence_config, sequence_blocks')
             .eq('id', campaignId)
             .single();
 
         if (!campaign) return;
-        if (campaign.status === 'cancelled' || campaign.status === 'completed') {
-            // Descarte silencioso de campanhas encerradas/canceladas
+        if (campaign.status === 'cancelled' || campaign.status === 'stopped' || campaign.status === 'completed' || campaign.ai_active === false) {
+            // Descarte silencioso de campanhas encerradas/paradas/canceladas
+            return;
+        }
+
+        // Verifica Lista de Cancelados (Opt-Out) antes de disparar
+        const optedOut = await campaignOptoutService.getActiveOptout(companyId, phone, { campaignId });
+        if (optedOut) {
+            if (campaignLeadRowId) {
+                await supabase.from('campaign_leads')
+                    .update({ status: 'failed', error_log: 'Lead na Lista de Cancelados (Opt-Out)' })
+                    .eq('id', campaignLeadRowId);
+            }
+            await updateCampaignStats(campaignId, 'failed').catch(() => {});
+            const { count: pendingAfterOptout } = await supabase
+                .from('campaign_leads')
+                .select('id', { count: 'exact', head: true })
+                .eq('campaign_id', campaignId)
+                .eq('status', 'pending');
+            if (pendingAfterOptout === 0) {
+                await supabase.from('campaigns')
+                    .update({ status: 'completed', updated_at: new Date() })
+                    .eq('id', campaignId)
+                    .eq('company_id', companyId);
+            }
             return;
         }
         if (campaign.status === 'paused') {
@@ -148,7 +177,7 @@ const worker = new Worker('campaign-sender', async (job) => {
             return;
         }
         if (campaign.status === 'scheduled') {
-            await supabase.from('campaigns').update({ status: 'processing', updated_at: new Date() }).eq('id', campaignId);
+            await supabase.from('campaigns').update({ status: 'processing', updated_at: new Date() }).eq('id', campaignId).eq('company_id', companyId);
         }
 
         const cfg = campaign.warmup_config || {};
@@ -168,10 +197,11 @@ const worker = new Worker('campaign-sender', async (job) => {
             return;
         }
 
-        // 3. Limite Diário por Empresa (Redis)
+        // 3. Limite Diário por Empresa (Redis — data local BRT para não resetar às 21h)
         const dailyLimit = Number(antiBan.daily_limit || 0);
         if (dailyLimit > 0 && connection.status === 'ready') {
-            const todayStr = new Date().toISOString().slice(0, 10);
+            const tz = scheduleWindow?.timezone || 'America/Sao_Paulo';
+            const todayStr = new Intl.DateTimeFormat('en-CA', { timeZone: tz }).format(new Date());
             const dailyKey = `camp:daily:${companyId}:${todayStr}`;
             const sentToday = Number(await connection.get(dailyKey) || 0);
             if (sentToday >= dailyLimit) {
@@ -249,7 +279,7 @@ const worker = new Worker('campaign-sender', async (job) => {
                     origin: 'campaign'
                 });
             }
-        } else {
+        } else if (finalMessage) {
             await sendMessage({
                 sessionId,
                 companyId,
@@ -262,6 +292,21 @@ const worker = new Worker('campaign-sender', async (job) => {
                     max_delay_seconds: antiBan.simulate_typing === false ? 0 : 6,
                     skip_presence: antiBan.simulate_typing === false
                 }
+            });
+        }
+
+        // 7.1 Envio de blocos adicionais (+) na sequência do disparo inicial
+        const seqBlocks = Array.isArray(campaign.sequence_blocks) ? campaign.sequence_blocks : [];
+        if (seqBlocks.length > 0) {
+            await delay(2000);
+            await campaignOptoutService.sendCampaignSequenceBlocks({
+                sessionId,
+                companyId,
+                to: phone,
+                blocks: seqBlocks,
+                renderTextFn: (raw) => renderCampaignMessage(raw, { name: leadName, phone, variables }, scheduleWindow?.timezone),
+                origin: 'campaign',
+                skipPresence: antiBan.simulate_typing === false
             });
         }
 
@@ -289,11 +334,14 @@ const worker = new Worker('campaign-sender', async (job) => {
             campaign_id: campaignId,
             campaign_name: campaignName || 'Campanha',
             agent_id: followupAgentId,
+            ai_authorized: enableAiFollowup,
             source: 'campaign',
             offer_context: finalMessage || activeMedia?.caption || ''
         });
 
         if (enableAiFollowup) {
+            // TTL longo (365 dias): a IA continua respondendo indefinidamente enquanto campaigns.ai_active === true (luz verde)
+            // Só para quando o usuário clicar explicitamente em STOP (encerrar campanha).
             await Promise.all([
                 aiStateStore.authorizeLead(companyId, phone, {
                     source: 'campaign',
@@ -301,7 +349,7 @@ const worker = new Worker('campaign-sender', async (job) => {
                     campaignName: campaignName || 'Campanha',
                     agentId: followupAgentId,
                     offerContext: finalMessage || activeMedia?.caption || '',
-                    ttlSeconds: aiWindowDays * 86400
+                    ttlSeconds: 365 * 86400
                 }),
                 aiStateStore.resumeAI(companyId, phone),
                 aiStateStore.appendSessionTurn(companyId, phone, 'model', finalMessage || `[Mídia: ${activeMedia?.type}]`)
@@ -455,29 +503,31 @@ const worker = new Worker('campaign-sender', async (job) => {
         max: 5,
         duration: 10000
     }
-});
+}) : null;
 
 let lastCampaignWorkerErrLog = 0;
 
-worker.on('failed', (job, err) => {
-    const msg = err?.message || String(err);
-    if (msg.includes('Missing key for job') || msg.includes('could not renew lock')) {
+if (worker) {
+    worker.on('failed', (job, err) => {
+        const msg = err?.message || String(err);
+        if (msg.includes('Missing key for job') || msg.includes('could not renew lock')) {
+            const now = Date.now();
+            if (now - lastCampaignWorkerErrLog > 30000) {
+                lastCampaignWorkerErrLog = now;
+                console.warn(`[WARN] [CAMPAIGN WORKER] Instabilidade transitória de lock/Redis (job ${job?.id}): ${msg}`);
+            }
+            return;
+        }
+        console.error(`[ERROR] [CAMPAIGN WORKER] Job ${job?.id} falhou: ${msg}`);
+    });
+
+    worker.on('error', (err) => {
         const now = Date.now();
         if (now - lastCampaignWorkerErrLog > 30000) {
             lastCampaignWorkerErrLog = now;
-            console.warn(`[WARN] [CAMPAIGN WORKER] Instabilidade transitória de lock/Redis (job ${job?.id}): ${msg}`);
+            const msg = err?.message || String(err);
+            const level = (msg.includes('ECONNREFUSED') || msg.includes('ETIMEDOUT')) ? 'CRITICAL' : 'WARN';
+            console.error(`[${level}] [CAMPAIGN WORKER] Erro interno do Worker: ${msg}`);
         }
-        return;
-    }
-    console.error(`[ERROR] [CAMPAIGN WORKER] Job ${job?.id} falhou: ${msg}`);
-});
-
-worker.on('error', (err) => {
-    const now = Date.now();
-    if (now - lastCampaignWorkerErrLog > 30000) {
-        lastCampaignWorkerErrLog = now;
-        const msg = err?.message || String(err);
-        const level = (msg.includes('ECONNREFUSED') || msg.includes('ETIMEDOUT')) ? 'CRITICAL' : 'WARN';
-        console.error(`[${level}] [CAMPAIGN WORKER] Erro interno do Worker: ${msg}`);
-    }
-});
+    });
+}

@@ -264,7 +264,11 @@ export const sendMessage = async ({
                     }
                 } catch (driveErr) {
                     console.error("❌ [SENDER] Falha ao baixar do Drive:", driveErr);
-                    await sock.sendMessage(jid, { text: "⚠️ Desculpe, não consegui baixar o arquivo solicitado do Drive." });
+                    const errMsgId = `3EB0${crypto.randomBytes(10).toString('hex').toUpperCase()}`;
+                    if (origin !== 'human_web') {
+                        await aiStateStore.markAiSent(sessionId, errMsgId, origin);
+                    }
+                    await sock.sendMessage(jid, { text: "⚠️ Desculpe, não consegui baixar o arquivo solicitado do Drive." }, { messageId: errMsgId });
                     return;
                 }
             }
@@ -345,8 +349,19 @@ export const sendMessage = async ({
 
             // 🛡️ [ANTI-ECO DETERMINÍSTICO] Pré-gera ID e registra no Redis ANTES do envio
             // Elimina 100% da race condition quando messages.upsert (fromMe) chega antes da Promise resolver
-            const preMessageId = `3EB0${crypto.randomBytes(10).toString('hex').toUpperCase()}`;
+            const generateMsgId = () => `3EB0${crypto.randomBytes(10).toString('hex').toUpperCase()}`;
+            const preMessageId = generateMsgId();
             const sendOpts = { messageId: preMessageId, ...(quoted ? { quoted } : {}) };
+            const sendFallbackMessage = async (payload) => {
+                const fallbackMsgId = generateMsgId();
+                if (origin !== 'human_web') {
+                    await aiStateStore.markAiSent(sessionId, fallbackMsgId, origin);
+                }
+                return sock.sendMessage(jid, payload, { messageId: fallbackMsgId });
+            };
+            const cleanMimetype = typeof mimetype === 'string' && mimetype.trim()
+                ? mimetype.split(';')[0].trim()
+                : undefined;
             const validMentions = Array.isArray(mentions) && mentions.length > 0 ? mentions : undefined;
 
             // Helper para montar botões nativeFlowMessage (Baileys v7)
@@ -491,7 +506,7 @@ export const sendMessage = async ({
                     } catch (albumErr) {
                         console.warn(`⚠️ [SENDER] Fallback de álbum para envio sequencial:`, albumErr.message);
                         for (const item of mediaItems) {
-                            sentMsg = await sock.sendMessage(jid, item);
+                            sentMsg = await sendFallbackMessage(item);
                             await delay(800);
                         }
                     }
@@ -544,7 +559,7 @@ export const sendMessage = async ({
                         if (fallbackMode === 'none') throw btnErr;
                         const quickReplies = buttons.filter(b => (b.type || 'quick_reply') === 'quick_reply');
                         if ((fallbackMode === 'poll' || fallbackMode === 'auto') && quickReplies.length >= 2) {
-                            sentMsg = await sock.sendMessage(jid, {
+                            sentMsg = await sendFallbackMessage({
                                 poll: {
                                     name: content || headerTitle || 'Escolha uma opção:',
                                     values: quickReplies.map(b => b.text || b.display_text || 'Opção'),
@@ -559,7 +574,7 @@ export const sendMessage = async ({
                                 if (b.type === 'cta_call' && b.phone) return `${i + 1}. ${label}: ${b.phone}`;
                                 return `${i + 1}. ${label}`;
                             }).join('\n');
-                            sentMsg = await sock.sendMessage(jid, {
+                            sentMsg = await sendFallbackMessage({
                                 text: `${headerTitle ? `*${headerTitle}*\n\n` : ''}${content || ''}\n\n${fallbackLines}${footer ? `\n\n_${footer}_` : ''}`
                             });
                         }
@@ -613,7 +628,7 @@ export const sendMessage = async ({
                         console.warn(`⚠️ [SENDER] Lista interativa falhou (${listErr.message}). Aplicando fallback texto.`);
                         if (fallbackMode === 'none') throw listErr;
                         const flatOptions = list.sections.flatMap(s => (s.rows || []).map(r => `• *${r.title}*${r.description ? ` — ${r.description}` : ''}`)).join('\n');
-                        sentMsg = await sock.sendMessage(jid, {
+                        sentMsg = await sendFallbackMessage({
                             text: `${list.title ? `*${list.title}*\n\n` : ''}${content || ''}\n\n${flatOptions}`
                         });
                     }
@@ -679,9 +694,9 @@ export const sendMessage = async ({
                                 .join('\n');
                             const cardCaption = `*${c.title || ''}*\n${c.body || ''}${linksText ? `\n\n${linksText}` : ''}`.trim();
                             if (c.imageUrl) {
-                                sentMsg = await sock.sendMessage(jid, { image: toMediaSource(c.imageUrl), caption: cardCaption });
+                                sentMsg = await sendFallbackMessage({ image: toMediaSource(c.imageUrl), caption: cardCaption });
                             } else {
-                                sentMsg = await sock.sendMessage(jid, { text: cardCaption });
+                                sentMsg = await sendFallbackMessage({ text: cardCaption });
                             }
                             await delay(900);
                         }
@@ -718,10 +733,14 @@ export const sendMessage = async ({
                         };
                         return map[ext] || 'application/octet-stream';
                     };
-                    const resolvedMime = (mimetype && mimetype !== 'application/octet-stream')
-                        ? mimetype
+                    const resolvedMime = (cleanMimetype && cleanMimetype !== 'application/octet-stream')
+                        ? cleanMimetype
                         : inferDocumentMime(fileName, url);
-                    const resolvedFileName = fileName || (typeof url === 'string' ? decodeURIComponent(url.split('?')[0].split('/').pop() || 'documento') : 'documento');
+                    let resolvedFileName = fileName || 'documento';
+                    if (!fileName && typeof url === 'string') {
+                        const rawSeg = url.split('?')[0].split('/').pop() || 'documento';
+                        try { resolvedFileName = decodeURIComponent(rawSeg); } catch { resolvedFileName = rawSeg; }
+                    }
                     sentMsg = await sock.sendMessage(jid, {
                         document: toMediaSource(url),
                         mimetype: resolvedMime,
@@ -773,7 +792,7 @@ export const sendMessage = async ({
                             url: "", 
                             productImageCount: 1 
                         },
-                        businessOwnerJid: sock.user.id 
+                        businessOwnerJid: normalizeJid(sock.user.id)
                     }, sendOpts);
                     break;
 
@@ -826,9 +845,9 @@ export const sendMessage = async ({
                     sentMsg = await sock.sendMessage(jid, { text: content || "" }, sendOpts);
             }
 
-            // Padrão Evolution API: armazena proto.Message em RAM para retry instantâneo de Bad MAC (getMessage)
+            // Padrão Evolution API: armazena proto.Message em RAM escopado por sessionId para retry de Bad MAC
             if (sentMsg?.key?.id && sentMsg?.message) {
-                cacheSentMessage(sentMsg);
+                cacheSentMessage(sentMsg, sessionId);
             }
 
             // Confirma também o ID real retornado pelo Baileys (cobre relayMessage/PIX/poll/card)

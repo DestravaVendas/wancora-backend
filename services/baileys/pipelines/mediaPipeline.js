@@ -19,11 +19,16 @@ const silentLogger = pino({ level: 'silent' });
 const MEDIA_DOWNLOAD_TIMEOUT_MS = 60_000;  // 60s para download + upload ao Supabase Storage
 const TRANSCRIPTION_TIMEOUT_MS  = 45_000;  // 45s para chamada à IA de transcrição
 
-const withTimeout = (promise, ms, fallback = null) =>
-    Promise.race([
+const withTimeout = (promise, ms, fallback = null) => {
+    let timer;
+    return Promise.race([
         promise,
-        new Promise(resolve => setTimeout(() => resolve(fallback), ms))
-    ]);
+        new Promise(resolve => {
+            timer = setTimeout(() => resolve(fallback), ms);
+            if (typeof timer.unref === 'function') timer.unref();
+        })
+    ]).finally(() => clearTimeout(timer));
+};
 
 class MediaPipeline {
     /**

@@ -91,18 +91,24 @@ export const enqueueAIAfterDebounce = async (messageData) => {
     }
 
     const contactKey = aiStateStore.normalizeContactKey(remote_jid);
-    const cacheKey = `${company_id}:${contactKey}`;
+    // Unifica variantes BR 8/9 dígitos na mesma chave de buffer para não dividir rajadas
+    const canonicalBufferKey = (/^55\d{2}9\d{8}$/.test(contactKey))
+        ? (contactKey.slice(0, 4) + contactKey.slice(5))
+        : contactKey;
+    const cacheKey = `${company_id}:${canonicalBufferKey}`;
 
     if (!liveMessageBuffers.has(cacheKey)) {
         liveMessageBuffers.set(cacheKey, {
             messages: [messageData],
             timer: null,
             firstAt: Date.now(),
-            transcriptWaits: 0
+            transcriptWaits: 0,
+            version: 1
         });
     } else {
         const buffer = liveMessageBuffers.get(cacheKey);
         buffer.messages.push(messageData);
+        buffer.version = (buffer.version || 0) + 1;
         if (buffer.timer) {
             clearTimeout(buffer.timer);
             buffer.timer = null;
@@ -114,10 +120,13 @@ export const enqueueAIAfterDebounce = async (messageData) => {
     const checkAndExecute = async () => {
         const currentBuffer = liveMessageBuffers.get(cacheKey);
         if (!currentBuffer) return;
+        const expectedVersion = currentBuffer.version;
 
         // 1. Revalida pausa humana antes de responder
         const currentPause = await aiStateStore.isAIPaused(company_id, contactKey).catch(() => ({ paused: false }));
+        if (liveMessageBuffers.get(cacheKey)?.version !== expectedVersion) return;
         if (currentPause.paused) {
+            if (currentBuffer.timer) clearTimeout(currentBuffer.timer);
             liveMessageBuffers.delete(cacheKey);
             return;
         }
@@ -126,6 +135,7 @@ export const enqueueAIAfterDebounce = async (messageData) => {
 
         // 2. Observador de digitação / gravação ao vivo
         const clientActive = await aiStateStore.isClientActive(company_id, contactKey).catch(() => false);
+        if (liveMessageBuffers.get(cacheKey)?.version !== expectedVersion) return;
         if (clientActive && elapsedTotal < MAX_OBSERVE_MS) {
             currentBuffer.timer = setTimeout(checkAndExecute, TYPING_EXTEND_MS);
             return;
@@ -134,9 +144,10 @@ export const enqueueAIAfterDebounce = async (messageData) => {
         // 3. Aguarda transcrição de áudio em andamento (se houver)
         if (currentBuffer.transcriptWaits < MAX_TRANSCRIPT_WAITS) {
             let hasPendingTranscript = false;
-            for (const m of currentBuffer.messages) {
+            for (const m of [...currentBuffer.messages]) {
                 if ((m.message_type === 'audio' || m.message_type === 'ptt') && m.whatsapp_id) {
                     const pending = await aiStateStore.isTranscriptPending(m.whatsapp_id).catch(() => false);
+                    if (liveMessageBuffers.get(cacheKey)?.version !== expectedVersion) return;
                     if (pending) {
                         hasPendingTranscript = true;
                         break;
@@ -150,7 +161,12 @@ export const enqueueAIAfterDebounce = async (messageData) => {
             }
         }
 
-        // 4. Flush atômico da RAM e execução direta no Sentinel (não bloqueia Event Loop)
+        // 4. Flush atômico da RAM (revalida version após todos os awaits para nunca perder mensagem nova)
+        if (liveMessageBuffers.get(cacheKey)?.version !== expectedVersion) return;
+        if (currentBuffer.timer) {
+            clearTimeout(currentBuffer.timer);
+            currentBuffer.timer = null;
+        }
         const finalMessages = [...currentBuffer.messages];
         liveMessageBuffers.delete(cacheKey);
 
@@ -162,10 +178,17 @@ export const enqueueAIAfterDebounce = async (messageData) => {
             ? (lastMsg.transcription || await aiStateStore.getTranscript(lastMsg.whatsapp_id).catch(() => null))
             : null;
 
+        // Preserva metadados críticos de QUALQUER mensagem da rajada (não perde se veio na 1ª msg)
         const consolidatedData = {
             ...lastMsg,
             content: combinedContent,
             transcription: lastTranscript || lastMsg.transcription || null,
+            quoted_content: finalMessages.find(m => m.quoted_content)?.quoted_content || lastMsg.quoted_content || null,
+            tracking_code: finalMessages.find(m => m.tracking_code)?.tracking_code || lastMsg.tracking_code || null,
+            lead_id: finalMessages.find(m => m.lead_id)?.lead_id || lastMsg.lead_id || null,
+            push_name: finalMessages.find(m => m.push_name)?.push_name || lastMsg.push_name || null,
+            is_recovery: finalMessages.some(m => Boolean(m.is_recovery)),
+            is_reanalyze: finalMessages.some(m => Boolean(m.is_reanalyze)),
             batchedCount: finalMessages.length,
             batchedIds: finalMessages.map(m => m.whatsapp_id).filter(Boolean)
         };

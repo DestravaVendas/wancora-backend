@@ -20,6 +20,7 @@ import { createClient } from '@supabase/supabase-js';
 import { Logger } from '../utils/logger.js';
 import { whatsappGateway } from '../services/gateway/whatsappGateway.js';
 import { aiStateStore } from '../services/ai/aiStateStore.js';
+import { campaignOptoutService } from '../services/campaigns/campaignOptoutService.js';
 import getRedisClient from '../services/redisClient.js';
 
 const supabase = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_KEY, {
@@ -31,6 +32,7 @@ const NUDGE_INTERVAL_MS  = 2 * 60 * 1000;   // Ciclo a cada 2 minutos
 const LOOKBACK_HOURS     = 6;               // Analisa conversas ativas nas últimas 6h
 const NUDGE_TTL_SECONDS  = 24 * 60 * 60;    // 24h de controle anti-loop por turno
 
+const MAX_MEMORY_NUDGE = 5000;
 const memoryNudgeCounts = new Map();
 let isRunning = false;
 
@@ -96,6 +98,10 @@ const incrementNudgeCount = async (key) => {
     }
     const prev = await getNudgeCount(key);
     const next = prev + 1;
+    if (memoryNudgeCounts.size >= MAX_MEMORY_NUDGE && !memoryNudgeCounts.has(key)) {
+        const oldestKey = memoryNudgeCounts.keys().next().value;
+        if (oldestKey) memoryNudgeCounts.delete(oldestKey);
+    }
     memoryNudgeCounts.set(key, { count: next, expiresAt: Date.now() + NUDGE_TTL_SECONDS * 1000 });
     return next;
 };
@@ -185,15 +191,16 @@ const runNudgeCheck = async () => {
             // Reverte para ordem cronológica (garante que pegamos as 500 mais RECENTES e não as mais antigas)
             const msgs = [...msgsRaw].reverse();
 
-            // Agrupa mensagens em ordem cronológica por telefone canônico BR
+            // Agrupa mensagens em ordem cronológica por (instância + telefone canônico BR) para não misturar chips
             const chats = new Map();
             for (const m of msgs) {
-                const key = canonicalPhone(m.remote_jid);
-                if (!chats.has(key)) chats.set(key, []);
-                chats.get(key).push(m);
+                const cPhone = canonicalPhone(m.remote_jid);
+                const key = `${m.session_id || 'default'}:${cPhone}`;
+                if (!chats.has(key)) chats.set(key, { canonPhone: cPhone, msgs: [] });
+                chats.get(key).msgs.push(m);
             }
 
-            for (const [canonPhone, chatMsgs] of chats.entries()) {
+            for (const { canonPhone, msgs: chatMsgs } of chats.values()) {
                 const lastMsg = chatMsgs[chatMsgs.length - 1];
 
                 // 1. Última mensagem precisa ser NOSSA (estamos esperando resposta do lead)
@@ -203,9 +210,29 @@ const runNudgeCheck = async () => {
                 const lastUserMsg = [...chatMsgs].reverse().find(m => m.from_me === false);
                 if (!lastUserMsg) continue;
 
-                // 3. Respeita bot_status do lead no CRM
+                // 3. Respeita bot_status do lead no CRM + Blacklist (is_ignored) + Lista de Cancelados (Opt-Out) + STOP de Campanha/Fluxo
                 const leadData = Array.isArray(lastMsg.leads) ? lastMsg.leads[0] : lastMsg.leads;
                 if (leadData && (leadData.bot_status === 'off' || leadData.bot_status === 'paused')) continue;
+
+                const isIgnored = await aiStateStore.isContactIgnored(companyId, lastMsg.remote_jid).catch(() => false);
+                if (isIgnored) continue;
+
+                const activeOptout = await campaignOptoutService.getActiveOptout(companyId, canonPhone).catch(() => null);
+                if (activeOptout) continue;
+
+                const authPassForStop = await aiStateStore.getLeadAuthorization(companyId, canonPhone).catch(() => null);
+                if (authPassForStop?.campaignId) {
+                    const [{ data: campCheck }, { data: flowCheck }] = await Promise.all([
+                        supabase.from('campaigns').select('status, ai_active').eq('id', authPassForStop.campaignId).maybeSingle(),
+                        supabase.from('campaign_flows').select('status, ai_active').eq('id', authPassForStop.campaignId).maybeSingle()
+                    ]);
+                    if (campCheck && (campCheck.ai_active === false || campCheck.status === 'stopped' || campCheck.status === 'cancelled')) {
+                        continue;
+                    }
+                    if (flowCheck && (flowCheck.ai_active === false || flowCheck.status === 'stopped' || flowCheck.status === 'archived')) {
+                        continue;
+                    }
+                }
 
                 // 4. Seleciona o agente compatível com a instância da conversa
                 const agent = companyAgents.find(a => {
@@ -331,8 +358,10 @@ const runNudgeCheck = async () => {
 
 export const startNudgeWorker = () => {
     console.log(`🔔 [NUDGE] Worker de Reengajamento Inteligente iniciado (ciclo 2 min).`);
-    setTimeout(() => {
+    const bootTimer = setTimeout(() => {
         runNudgeCheck();
-        setInterval(runNudgeCheck, NUDGE_INTERVAL_MS);
+        const iv = setInterval(runNudgeCheck, NUDGE_INTERVAL_MS);
+        if (typeof iv.unref === 'function') iv.unref();
     }, FIRST_RUN_DELAY_MS);
+    if (typeof bootTimer.unref === 'function') bootTimer.unref();
 };

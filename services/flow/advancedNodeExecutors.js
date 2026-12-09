@@ -5,9 +5,23 @@ import { registerNodeExecutor } from './flowExecutionEngine.js';
 import { pickNextSeller } from './salesRoundRobinService.js';
 import { whatsappGateway } from '../gateway/whatsappGateway.js';
 import { aiStateStore } from '../ai/aiStateStore.js';
-import { handoffAndReport, checkAvailability } from '../ai/agentTools.js';
+import { leadTracker } from '../tracking/leadTracker.js';
+import { campaignOptoutService } from '../campaigns/campaignOptoutService.js';
+import { handoffAndReport } from '../ai/agentTools.js';
+import { callFallbackLLM } from '../ai/llmFallback.js';
 import { buildSystemPrompt } from '../../utils/promptBuilder.js';
-import { assertSafeExternalUrl } from '../../utils/urlGuard.js';
+import { assertSafeExternalUrlWithDns } from '../../utils/urlGuard.js';
+
+const withTimeout = (promise, ms = 18000) => {
+    let timer;
+    return Promise.race([
+        promise,
+        new Promise((_, reject) => {
+            timer = setTimeout(() => reject(new Error(`Timeout (${ms}ms)`)), ms);
+            if (typeof timer.unref === 'function') timer.unref();
+        })
+    ]).finally(() => clearTimeout(timer));
+};
 
 const supabase = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_KEY, {
     auth: { persistSession: false }
@@ -403,6 +417,9 @@ registerNodeExecutor('schedule_meeting', async ({ node, run, sessionId }) => {
 // =============================================================================
 registerNodeExecutor('ai_agent', async ({ node, flow, run, sessionId, enqueueFlowStep, setWaitingPointer }) => {
     if (!sessionId) throw new Error('Sessão WhatsApp indisponível para o nó Agente IA.');
+    if (flow.ai_active === false || flow.status === 'stopped') {
+        return { stop: true, summary: { stopped_reason: 'flow_ai_stopped' } };
+    }
 
     const clientBundle = await getCompanyGeminiClient(run.company_id);
     if (!clientBundle?.ai) throw new Error('API Key Gemini não configurada para esta empresa.');
@@ -418,6 +435,8 @@ registerNodeExecutor('ai_agent', async ({ node, flow, run, sessionId, enqueueFlo
     const maxTurns = Math.max(1, Math.min(20, Number(node.data?.max_turns || 6)));
     const currentTurns = Number(run.context?.ai_node_turns?.[node.id] || 0);
     const userMessage = run.context?.last_reply || `Inicie o atendimento da campanha "${flow.name}" com ${run.lead_name || 'o cliente'}.`;
+    const flowMaterials = Array.isArray(flow.ai_materials) ? flow.ai_materials : [];
+    const flowOptoutCfg = flow.optout_config || {};
 
     const mergedAgent = {
         ...agent,
@@ -432,11 +451,21 @@ registerNodeExecutor('ai_agent', async ({ node, flow, run, sessionId, enqueueFlo
     let systemInstruction = buildSystemPrompt(mergedAgent);
     systemInstruction += `\n\n[CONTROLE DE FLUXO DA CAMPANHA "${flow.name}"]
 Você está executando uma etapa de um fluxo automatizado.
+PROTOCOLO ZERO INSISTÊNCIA ANTI-BAN: Se o lead demonstrar desinteresse ou recusar a abordagem, despeça-se educadamente em 1 frase curta SEM insistir e finalize com [FLOW_OUT:rejected].
 Quando uma destas condições acontecer, adicione EXATAMENTE uma destas tags no final da resposta (ela será removida antes de enviar ao cliente):
 - [FLOW_OUT:goal_met] -> Quando o objetivo desta etapa for cumprido com sucesso (lead aceitou, qualificou ou confirmou).
 - [FLOW_OUT:rejected] -> Quando o lead recusar claramente ou não tiver perfil/interesse.
 - [FLOW_OUT:human] -> Quando o lead pedir atendimento humano ou o caso exigir intervenção manual.
 Se ainda precisa continuar conversando para atingir o objetivo, NÃO coloque nenhuma tag [FLOW_OUT:...].`;
+
+    if (flowMaterials.length > 0) {
+        const matList = flowMaterials
+            .map((m, idx) => `- ID="${m.id || idx + 1}" | Título="${m.title || 'Material'}" | Quando enviar: ${m.trigger_hint || 'quando o lead solicitar'}`)
+            .join('\n');
+        systemInstruction += `\n\n[MATERIAIS SOB DEMANDA DO FLUXO]
+Se o lead solicitar algum dos materiais abaixo, inclua a tag [SEND_MATERIAL:<ID>] no final da resposta (ela será removida e o arquivo/link será enviado automaticamente no WhatsApp):
+${matList}`;
+    }
 
     const recentTurns = await aiStateStore.getRecentTurns(run.company_id, run.contact_jid);
     const contents = [
@@ -444,14 +473,46 @@ Se ainda precisa continuar conversando para atingir o objetivo, NÃO coloque nen
         { role: 'user', parts: [{ text: userMessage }] }
     ];
 
-    const res = await ai.models.generateContent({
-        model: agent.model && !/preview|1\.5|2\.0|2\.5/i.test(agent.model) ? agent.model : 'gemini-3.5-flash-lite',
-        contents,
-        config: { systemInstruction, temperature: 0.45 }
-    });
-
-    let reply = String(res.text || '').trim();
+    const modelName = agent.model && !/preview|1\.5|2\.0|2\.5/i.test(agent.model) ? agent.model : 'gemini-3.5-flash-lite';
+    let reply = '';
+    try {
+        const res = await withTimeout(ai.models.generateContent({
+            model: modelName,
+            contents,
+            config: { systemInstruction, temperature: 0.45 }
+        }), 20000);
+        reply = String(res?.text || '').trim();
+    } catch (genErr) {
+        const msg = String(genErr?.message || '');
+        if (/429|503|500|RESOURCE_EXHAUSTED|overloaded|Timeout/i.test(msg)) {
+            await new Promise(r => setTimeout(r, 2000));
+            try {
+                const resLite = await withTimeout(ai.models.generateContent({
+                    model: 'gemini-3.5-flash-lite',
+                    contents,
+                    config: { systemInstruction, temperature: 0.45 }
+                }), 20000);
+                reply = String(resLite?.text || '').trim();
+            } catch {
+                const l3 = await callFallbackLLM({ systemInstruction, contents, temperature: 0.45 });
+                if (l3?.text) {
+                    reply = String(l3.text).trim();
+                } else {
+                    throw genErr;
+                }
+            }
+        } else {
+            throw genErr;
+        }
+    }
     let branch = null;
+
+    // Extrai eventuais pedidos de envio de material [SEND_MATERIAL:<ID>]
+    const requestedMaterialIds = [];
+    reply = reply.replace(/\[SEND_MATERIAL:([^\]]+)\]/gi, (_, matId) => {
+        if (matId) requestedMaterialIds.push(String(matId).trim());
+        return '';
+    }).trim();
 
     const outMatch = reply.match(/\[FLOW_OUT:(goal_met|rejected|human)\]/i);
     if (outMatch) {
@@ -478,6 +539,60 @@ Se ainda precisa continuar conversando para atingir o objetivo, NÃO coloque nen
         }
         await aiStateStore.appendSessionTurn(run.company_id, run.contact_jid, 'user', userMessage);
         await aiStateStore.appendSessionTurn(run.company_id, run.contact_jid, 'model', chunks.join('\n'));
+    }
+
+    // Envia materiais sob demanda solicitados pela IA
+    for (const matId of requestedMaterialIds) {
+        const mat = flowMaterials.find(m => String(m.id) === matId || String(m.title || '').toLowerCase() === matId.toLowerCase());
+        if (mat) {
+            await campaignOptoutService.sendCampaignMaterialItem({
+                sessionId,
+                companyId: run.company_id,
+                to: run.contact_jid,
+                material: mat,
+                origin: 'ai'
+            }).catch(() => {});
+        }
+    }
+
+    // Registra lead no LeadTracker + autoriza IA (TTL 365d)
+    const cleanPhone = String(run.phone || run.contact_jid || '').split('@')[0].replace(/\D/g, '');
+    if (cleanPhone && branch !== 'rejected') {
+        leadTracker.upsertLeadContext(run.company_id, {
+            lead_id: run.lead_id || null,
+            lead_name: run.lead_name || null,
+            phone: cleanPhone,
+            jid: run.contact_jid,
+            session_id: sessionId,
+            campaign_id: flow.id,
+            campaign_name: flow.name || 'Fluxo Visual',
+            agent_id: agent.id || null,
+            ai_authorized: true,
+            source: 'flow'
+        });
+        await aiStateStore.authorizeLead(run.company_id, cleanPhone, {
+            source: 'flow',
+            campaignId: flow.id,
+            campaignName: flow.name || 'Fluxo Visual',
+            agentId: agent.id || null,
+            ttlSeconds: 365 * 86400
+        }).catch(() => {});
+    }
+
+    // Se o lead recusou (branch === 'rejected'), registra imediatamente na Lista de Cancelados + envia despedida configurada
+    if (branch === 'rejected' && cleanPhone) {
+        await campaignOptoutService.markLeadOptedOut({
+            companyId: run.company_id,
+            flowId: flow.id,
+            leadId: run.lead_id || null,
+            phone: cleanPhone,
+            leadName: run.lead_name || null,
+            reason: 'flow_ai_rejected',
+            lastMessage: userMessage,
+            optoutConfig: flowOptoutCfg,
+            sessionId,
+            remoteJid: run.contact_jid
+        }).catch(() => {});
     }
 
     const nextTurns = currentTurns + 1;
@@ -563,7 +678,7 @@ registerNodeExecutor('webhook_http', async ({ node, flow, run }) => {
     if (!targetUrl) return { nextBranch: 'error', summary: { error: 'missing_url' } };
 
     try {
-        assertSafeExternalUrl(targetUrl);
+        await assertSafeExternalUrlWithDns(targetUrl);
         const method = node.data?.webhook_method === 'GET' ? 'GET' : 'POST';
         const headers = typeof node.data?.webhook_headers === 'object' && node.data.webhook_headers
             ? node.data.webhook_headers
@@ -574,6 +689,8 @@ registerNodeExecutor('webhook_http', async ({ node, flow, run }) => {
             method,
             headers: { 'Content-Type': 'application/json', ...headers },
             timeout: 10000,
+            maxRedirects: 0,
+            maxContentLength: 1024 * 1024,
             ...(method === 'POST' ? {
                 data: {
                     flow_id: flow.id,

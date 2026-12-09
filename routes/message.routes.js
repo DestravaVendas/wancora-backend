@@ -18,9 +18,9 @@ router.use(requireSessionTenant);
 // Enviar Mensagem (Origem Humana via Tela do Wancora CRM — validado via Zod)
 router.post("/send", validate(MessageSendSchema), async (req, res) => {
   const { 
-      sessionId, to, text, type, url, caption, 
-      poll, location, contact, product, card, ptt, mimetype, fileName
-  } = req.body;
+      sessionId, to, text, type, url, driveFileId, caption, 
+      poll, location, contact, product, card, ptt, mimetype, fileName, quoted
+  } = req.body || {};
   
   const companyId = req.user.companyId;
   
@@ -37,7 +37,7 @@ router.post("/send", validate(MessageSendSchema), async (req, res) => {
         to: cleanTo,
         type: type || 'text',
         content: text,
-        url, caption, poll, location, contact, product, card, ptt, mimetype, fileName,
+        url, driveFileId, caption, poll, location, contact, product, card, ptt, mimetype, fileName, quoted,
         companyId,
         origin: 'human_web'
     };
@@ -66,9 +66,9 @@ router.post("/send", validate(MessageSendSchema), async (req, res) => {
         else if (payload.type === 'location' && location) displayContent = JSON.stringify(location);
         else if (payload.type === 'contact' && contact) displayContent = JSON.stringify(contact);
         else if (payload.type === 'card' && card) displayContent = JSON.stringify(card);
-        else if (payload.type === 'pix') displayContent = text;
+        else if (payload.type === 'pix') displayContent = text || url || '[PIX]';
 
-        const { data: savedRow } = await supabase.from("messages").upsert({
+        const { data: savedRow, error: upsertErr } = await supabase.from("messages").upsert({
             company_id: companyId,
             lead_id: leadId,
             session_id: sessionId,
@@ -81,6 +81,7 @@ router.post("/send", validate(MessageSendSchema), async (req, res) => {
             status: "sent",
             created_at: new Date()
         }, { onConflict: 'remote_jid, whatsapp_id' }).select('id').maybeSingle();
+        if (upsertErr) console.warn(`⚠️ [MESSAGE SEND] Falha ao salvar otimisticamente em messages:`, upsertErr.message);
 
         return res.json({ success: true, id: sentMsg?.key?.id, dbId: savedRow?.id || null });
     }

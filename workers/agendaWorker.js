@@ -390,17 +390,23 @@ const processReminders = async () => {
                         _sent_rule_ids: [...sentRuleIds]
                     };
 
-                    // Verifica se TODAS as regras antes do evento foram disparadas
-                    const allRuleFired = leadReminders.every(rule => {
+                    // Verifica se TODAS as regras antes do evento (lead + admin) foram disparadas
+                    const allLeadFired = leadReminders.every(rule => {
                         const ruleId = rule.id || `rule_${rule.type}_${rule.time_amount}_${rule.time_unit}`;
                         return sentRuleIds.has(ruleId);
                     });
+                    const hasAdminTarget = Boolean(config.admin_phone && cleanPhone(config.admin_phone));
+                    const allAdminFired = !hasAdminTarget || adminReminders.every(rule => {
+                        const ruleId = `admin_${rule.id || `${rule.time_amount}_${rule.time_unit}`}`;
+                        return sentRuleIds.has(ruleId);
+                    });
+                    const allRuleFired = allLeadFired && allAdminFired;
 
                     // Se todas as regras já foram disparadas, seta reminder_sent=true definitivamente
                     await supabase.from('appointments').update({
                         custom_notification_config: updatedStateConfig,
                         reminder_sent: allRuleFired
-                    }).eq('id', app.id);
+                    }).eq('id', app.id).eq('company_id', app.company_id);
 
                     if (allRuleFired) {
                         console.log(`🏁 [Agenda] Todos os lembretes do appointment ${app.id} foram enviados. reminder_sent=true.`);

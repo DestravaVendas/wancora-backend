@@ -6,6 +6,9 @@ import getRedisClient from '../redisClient.js';
 import { whatsappGateway } from '../gateway/whatsappGateway.js';
 import { getSessionId } from '../../controllers/whatsappController.js';
 import { aiStateStore } from '../ai/aiStateStore.js';
+import { leadTracker } from '../tracking/leadTracker.js';
+import { campaignOptoutService } from '../campaigns/campaignOptoutService.js';
+import { formatTinyInstruction } from '../../utils/tinyFont.js';
 import { Logger } from '../../utils/logger.js';
 
 const supabase = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_KEY, {
@@ -246,8 +249,12 @@ const executeDispatchBlocks = async ({ node, flow, run, sessionId }) => {
         const b = blocks[i];
         const renderedContent = renderTemplate(b.content, ctx);
         const renderedCaption = renderTemplate(b.caption, ctx);
+        const tinyInst = b.instruction ? formatTinyInstruction(b.instruction) : '';
+        const finalCaption = [tinyInst, renderedCaption].filter(Boolean).join('\n\n');
+        const rawType = String(b.type || 'text').toLowerCase();
+        const normalizedType = ['html', 'file', 'pdf'].includes(rawType) ? 'document' : rawType;
 
-        if (b.type === 'reaction') {
+        if (normalizedType === 'reaction') {
             if (node.data?.enable_reactions !== false && run.context?.last_message_id && b.reactionEmoji) {
                 await whatsappGateway.react(sessionId, run.contact_jid, run.context.last_message_id, b.reactionEmoji);
             }
@@ -258,13 +265,13 @@ const executeDispatchBlocks = async ({ node, flow, run, sessionId }) => {
             sessionId,
             companyId: run.company_id,
             to: run.contact_jid,
-            type: b.type || 'text',
+            type: normalizedType,
             content: renderedContent,
             url: b.url,
-            caption: renderedCaption,
+            caption: finalCaption,
             fileName: b.fileName,
             mimetype: b.mimetype,
-            ptt: b.type === 'ptt_live' || b.type === 'audio',
+            ptt: normalizedType === 'ptt_live' || normalizedType === 'audio',
             driveFileId: b.driveFileId,
             viewOnce: Boolean(b.viewOnce),
             simulateRecordingSeconds: b.simulateRecordingSeconds || null,
@@ -289,6 +296,32 @@ const executeDispatchBlocks = async ({ node, flow, run, sessionId }) => {
         if (b.delayAfterSeconds && Number(b.delayAfterSeconds) > 0 && i < blocks.length - 1) {
             await new Promise(r => setTimeout(r, Math.min(Number(b.delayAfterSeconds) * 1000, 30000)));
         }
+    }
+
+    // 🎯 Registra lead no LeadTracker + autoriza IA (TTL 365d) para que o Sentinel identifique o Fluxo Visual,
+    // seus ai_materials, optout_config e estado ai_active quando o lead responder fora de waiting_reply!
+    const cleanPhone = String(run.phone || run.contact_jid || '').split('@')[0].replace(/\D/g, '');
+    if (cleanPhone && flow.ai_active !== false) {
+        const firstText = renderTemplate(blocks.find(b => b?.content || b?.caption)?.content || blocks.find(b => b?.caption)?.caption || '', ctx);
+        leadTracker.upsertLeadContext(run.company_id, {
+            lead_id: run.lead_id || null,
+            lead_name: run.lead_name || null,
+            phone: cleanPhone,
+            jid: run.contact_jid,
+            session_id: sessionId,
+            campaign_id: flow.id,
+            campaign_name: flow.name || 'Fluxo Visual',
+            ai_authorized: true,
+            source: 'flow',
+            offer_context: firstText
+        });
+        await aiStateStore.authorizeLead(run.company_id, cleanPhone, {
+            source: 'flow',
+            campaignId: flow.id,
+            campaignName: flow.name || 'Fluxo Visual',
+            offerContext: firstText,
+            ttlSeconds: 365 * 86400
+        }).catch(() => {});
     }
 
     return { nextBranch: 'out', summary: { blocks_sent: blocks.length } };
@@ -454,7 +487,7 @@ const executeStopAndAlert = async ({ node, flow, run, sessionId }) => {
 // LOOP PRINCIPAL DE EXECUÇÃO DE UM NÓ DO GRAFO
 // =============================================================================
 
-export const executeFlowNode = async ({ runId, flowId, companyId, nodeId, stepCount = 0, isTimeout = false }) => {
+export const executeFlowNode = async ({ runId, flowId, companyId, nodeId, stepCount = 0, isTimeout = false, isFinalAttempt = true }) => {
     const started = Date.now();
 
     const [{ data: run }, { data: flow }] = await Promise.all([
@@ -464,15 +497,44 @@ export const executeFlowNode = async ({ runId, flowId, companyId, nodeId, stepCo
 
     if (!run || !flow) return;
     if (['completed', 'stopped', 'failed'].includes(run.status)) return;
-    if (flow.status !== 'active') return;
+    if (flow.status !== 'active' || flow.ai_active === false) return;
     if (run.opt_out) return;
+
+    // 🚫 [OPT-OUT & AUDITORIA RETROATIVA] Impede que o fluxo continue enviando nós para leads na Lista de Cancelados
+    const runPhoneCheck = String(run.phone || run.contact_jid || '').split('@')[0].replace(/\D/g, '');
+    if (runPhoneCheck) {
+        const activeOptout = await campaignOptoutService.getActiveOptout(companyId, runPhoneCheck, { flowId: flow.id }).catch(() => null);
+        if (activeOptout) {
+            await supabase.from('campaign_flow_runs').update({
+                status: 'stopped',
+                opt_out: true,
+                last_error: 'lead_in_optout_list',
+                completed_at: new Date()
+            }).eq('id', run.id).eq('company_id', companyId);
+            return;
+        }
+        const historyAudit = await campaignOptoutService.auditHistoryForRefusal(companyId, runPhoneCheck, {
+            flowId: flow.id,
+            leadId: run.lead_id || null,
+            leadName: run.lead_name || null
+        }).catch(() => ({ refused: false }));
+        if (historyAudit?.refused) {
+            await supabase.from('campaign_flow_runs').update({
+                status: 'stopped',
+                opt_out: true,
+                last_error: 'history_refusal_detected',
+                completed_at: new Date()
+            }).eq('id', run.id).eq('company_id', companyId);
+            return;
+        }
+    }
 
     if (stepCount >= MAX_STEPS_PER_RUN) {
         await supabase.from('campaign_flow_runs').update({
             status: 'stopped',
             last_error: 'MAX_STEPS_EXCEEDED (proteção anti-loop)',
             completed_at: new Date()
-        }).eq('id', run.id);
+        }).eq('id', run.id).eq('company_id', companyId);
         return;
     }
 
@@ -596,15 +658,14 @@ export const executeFlowNode = async ({ runId, flowId, companyId, nodeId, stepCo
                     }
 
                     const resumeAt = new Date(Date.now() + delayMs);
-                    await supabase.from('campaign_flow_runs').update({ status: 'waiting_delay', resume_at: resumeAt }).eq('id', run.id);
+                    await supabase.from('campaign_flow_runs').update({ status: 'waiting_delay', resume_at: resumeAt }).eq('id', run.id).eq('company_id', companyId);
                     await logStep({
                         companyId, flowId, runId, nodeId: node.id, nodeType: node.type,
                         status: 'waiting', branchTaken: 'timeout', durationMs: Date.now() - started,
                         payloadSummary: { mode, delay_ms: delayMs }
                     });
-                    for (const edge of nextEdges) {
-                        await enqueueFlowStep({ runId, flowId, companyId, nodeId: edge.target, stepCount: stepCount + 1, delayMs });
-                    }
+                    // Avança exclusivamente pela 1ª aresta (sem fan-out concorrente no mesmo runId)
+                    await enqueueFlowStep({ runId, flowId, companyId, nodeId: nextEdges[0].target, stepCount: stepCount + 1, delayMs });
                     return;
                 }
 
@@ -615,7 +676,7 @@ export const executeFlowNode = async ({ runId, flowId, companyId, nodeId, stepCo
                 case 'ab_split': {
                     const pctA = Math.min(99, Math.max(1, Number(node.data?.split_percent_a ?? 50)));
                     const chosen = Math.random() * 100 < pctA ? 'variant_a' : 'variant_b';
-                    await supabase.from('campaign_flow_runs').update({ ab_variant: chosen }).eq('id', run.id);
+                    await supabase.from('campaign_flow_runs').update({ ab_variant: chosen }).eq('id', run.id).eq('company_id', companyId);
                     outcome = { nextBranch: chosen, summary: { variant: chosen, split_a: pctA } };
                     break;
                 }
@@ -643,34 +704,33 @@ export const executeFlowNode = async ({ runId, flowId, companyId, nodeId, stepCo
 
         if (outcome.stop || outcome.waiting) return;
 
-        // Avança para o(s) próximo(s) nó(s)
+        // Avança para o próximo nó (1 destino determinístico — sem fan-out concorrente)
         const nextEdges = findNextEdges(edges, node.id, outcome.nextBranch);
         if (nextEdges.length === 0) {
             await supabase.from('campaign_flow_runs').update({
                 status: 'completed',
                 completed_at: new Date()
-            }).eq('id', run.id);
+            }).eq('id', run.id).eq('company_id', companyId);
             return;
         }
 
-        for (const edge of nextEdges) {
-            await enqueueFlowStep({
-                runId, flowId, companyId,
-                nodeId: edge.target,
-                stepCount: stepCount + 1,
-                delayMs: 500
-            });
-        }
+        await enqueueFlowStep({
+            runId, flowId, companyId,
+            nodeId: nextEdges[0].target,
+            stepCount: stepCount + 1,
+            delayMs: 500
+        });
     } catch (err) {
-        Logger.error('flow_engine', `Erro no nó ${node.id} (${node.type}) do fluxo ${flowId}`, { error: err.message, runId }, companyId);
+        Logger.error('flow_engine', `Erro no nó ${node.id} (${node.type}) do fluxo ${flowId}`, { error: err.message, runId, isFinalAttempt }, companyId);
         await logStep({
             companyId, flowId, runId, nodeId: node.id, nodeType: node.type,
             status: 'failed', durationMs: Date.now() - started, errorMessage: err.message
         });
+        // Só marca `status = 'failed'` na última tentativa do BullMQ (permite retries 2/3 e 3/3 funcionarem!)
         await supabase.from('campaign_flow_runs').update({
-            status: 'failed',
+            ...(isFinalAttempt ? { status: 'failed' } : {}),
             last_error: err.message
-        }).eq('id', run.id);
+        }).eq('id', run.id).eq('company_id', companyId);
         throw err;
     }
 };
@@ -687,6 +747,20 @@ export const enrollLeadInFlow = async ({ companyId, flow, lead }) => {
     const cleanPhone = String(lead.phone || '').replace(/\D/g, '');
     const contactJid = lead.jid || (cleanPhone ? `${cleanPhone}@s.whatsapp.net` : null);
     if (!contactJid) throw new Error('Lead sem telefone/JID válido.');
+
+    // Deduplicação: não inscreve o mesmo telefone em duplicidade enquanto já houver run ativo neste fluxo
+    if (cleanPhone) {
+        const { data: existingRun } = await supabase
+            .from('campaign_flow_runs')
+            .select('*')
+            .eq('company_id', companyId)
+            .eq('flow_id', flow.id)
+            .eq('phone', cleanPhone)
+            .in('status', ['running', 'waiting_delay', 'waiting_reply'])
+            .limit(1)
+            .maybeSingle();
+        if (existingRun) return existingRun;
+    }
 
     const { data: run, error } = await supabase
         .from('campaign_flow_runs')
@@ -743,17 +817,42 @@ export const resumeWaitingFlowOnMessage = async ({ companyId, remoteJid, text, i
 
     const cleanText = String(text || interactiveReply?.text || '').trim();
 
-    // Opt-out global automático
-    if (OPT_OUT_REGEX.test(cleanText)) {
+    // Verifica estado real do fluxo: se foi encerrado no STOP (status === 'stopped' ou ai_active === false), limpa ponteiro e não retoma!
+    const { data: flowMeta } = await supabase
+        .from('campaign_flows')
+        .select('id, name, status, ai_active, edges, session_id, optout_config')
+        .eq('id', waiting.flowId)
+        .eq('company_id', companyId)
+        .maybeSingle();
+
+    if (!flowMeta || flowMeta.status === 'stopped' || flowMeta.ai_active === false) {
         await clearWaitingPointer(companyId, contactKey);
+        return { handled: false, delegateToAi: false };
+    }
+
+    // Opt-out global automático + detecção inteligente de recusa/desinteresse
+    if (OPT_OUT_REGEX.test(cleanText) || campaignOptoutService.detectRefusalOrDisinterest(cleanText)) {
+        await clearWaitingPointer(companyId, contactKey);
+        const cleanPhone = String(remoteJid).split('@')[0].replace(/\D/g, '');
         await supabase.from('campaign_flow_runs').update({
             status: 'stopped',
             opt_out: true,
             last_error: 'opt_out_by_lead',
             completed_at: new Date()
         }).eq('id', waiting.runId);
-        await aiStateStore.pauseAI(companyId, contactKey, 'opt_out');
-        console.log(`🛑 [FLOW ENGINE] Opt-out detectado para ${contactKey}. Run ${waiting.runId} encerrado.`);
+        const optCfg = flowMeta.optout_config || {};
+        const sid = flowMeta.session_id || await getSessionId(companyId).catch(() => null);
+        await campaignOptoutService.markLeadOptedOut({
+            companyId,
+            flowId: waiting.flowId,
+            phone: cleanPhone || contactKey,
+            reason: 'flow_refusal_detected',
+            lastMessage: cleanText,
+            optoutConfig: optCfg,
+            sessionId: sid,
+            remoteJid
+        }).catch(() => {});
+        console.log(`🛑 [FLOW ENGINE] Opt-out/recusa detectado para ${contactKey}. Run ${waiting.runId} encerrado e registrado em campaign_optouts.`);
         return { handled: true, delegateToAi: false };
     }
 
@@ -805,16 +904,14 @@ export const resumeWaitingFlowOnMessage = async ({ companyId, remoteJid, text, i
         return { handled: true, delegateToAi: false };
     }
 
-    for (const edge of nextEdges) {
-        await enqueueFlowStep({
-            runId: run.id,
-            flowId: waiting.flowId,
-            companyId,
-            nodeId: edge.target,
-            stepCount: (run.step_count || waiting.stepCount || 1) + 1,
-            delayMs: 200
-        });
-    }
+    await enqueueFlowStep({
+        runId: run.id,
+        flowId: waiting.flowId,
+        companyId,
+        nodeId: nextEdges[0].target,
+        stepCount: (run.step_count || waiting.stepCount || 1) + 1,
+        delayMs: 200
+    });
 
     return { handled: true, delegateToAi: false };
 };
@@ -932,9 +1029,10 @@ export const matchAndTriggerKeywordFlows = async ({ companyId, remoteJid, text, 
     if (!activeFlows) {
         const { data } = await supabase
             .from('campaign_flows')
-            .select('id, name, version, nodes, edges, anti_ban_config, session_id')
+            .select('id, name, version, nodes, edges, anti_ban_config, session_id, ai_active')
             .eq('company_id', companyId)
-            .eq('status', 'active');
+            .eq('status', 'active')
+            .neq('ai_active', false);
         activeFlows = (data || []).filter(f =>
             Array.isArray(f.nodes) && f.nodes.some(n => n.type === 'trigger' && n.data?.trigger_source === 'keyword')
         );
@@ -952,6 +1050,8 @@ export const matchAndTriggerKeywordFlows = async ({ companyId, remoteJid, text, 
         if (!matched) continue;
 
         const cleanPhone = String(remoteJid).split('@')[0].replace(/\D/g, '');
+        const activeOptout = await campaignOptoutService.getActiveOptout(companyId, cleanPhone, { flowId: flow.id }).catch(() => null);
+        if (activeOptout && !campaignOptoutService.looksLikeExplicitInterest(cleanText)) continue;
         const phoneVariants = [cleanPhone];
         if (cleanPhone.startsWith('55') && cleanPhone.length === 13 && cleanPhone[4] === '9') {
             phoneVariants.push(cleanPhone.slice(0, 4) + cleanPhone.slice(5));
@@ -1001,7 +1101,9 @@ if (redisConnection && (serverRole === 'monolith' || serverRole === 'worker')) {
 
     flowWorker = new Worker('flow_execution_queue', async (job) => {
         if (job.name === 'execute_node') {
-            await executeFlowNode(job.data);
+            const maxAttempts = Number(job.opts?.attempts || 1);
+            const isFinalAttempt = (Number(job.attemptsMade || 0) + 1) >= maxAttempts;
+            await executeFlowNode({ ...job.data, isFinalAttempt });
         }
     }, {
         connection: workerRedisConnection,

@@ -148,14 +148,22 @@ const flushToDB = async (sessionId) => {
         }
 
         if (idsToDelete.length > 0) {
+            const byType = new Map();
             for (const item of idsToDelete) {
-                try {
-                    await supabase.from('baileys_auth_state')
+                if (!byType.has(item.type)) byType.set(item.type, []);
+                byType.get(item.type).push(item.id);
+            }
+            for (const [dataType, idList] of byType.entries()) {
+                for (let i = 0; i < idList.length; i += 200) {
+                    const { error: delErr } = await supabase.from('baileys_auth_state')
                         .delete()
                         .eq('session_id', sessionId)
-                        .eq('data_type', item.type)
-                        .eq('key_id', item.id);
-                } catch(e) {}
+                        .eq('data_type', dataType)
+                        .in('key_id', idList.slice(i, i + 200));
+                    if (delErr) {
+                        logAuthThrottled(sessionId, 'WARN', `Falha ao deletar chaves ${dataType} (${sessionId}): ${delErr.message}`);
+                    }
+                }
             }
         }
     } catch (e) {
@@ -321,7 +329,11 @@ export const useSupabaseAuthState = async (sessionId) => {
         }
         if (!data?.payload) return null;
         
-        return fixBuffer(data.payload);
+        const parsedCreds = fixBuffer(data.payload);
+        if (!parsedCreds) {
+            throw new Error(`[AUTH] Falha ao desserializar credenciais existentes de ${sessionId} (abortando para não sobrescrever com initAuthCreds).`);
+        }
+        return parsedCreds;
     };
 
     const creds = (await fetchCreds()) || initAuthCreds();
@@ -407,9 +419,12 @@ export const useSupabaseAuthState = async (sessionId) => {
                         flushCriticalToDB(sessionId, criticalBatch).catch(() => {});
                     }
 
-                    // 3. Aciona o gravador de fundo (só salva na nuvem a cada 500ms)
-                    if (!cache.isFlushing) {
-                        setTimeout(() => flushToDB(sessionId), 500);
+                    // 3. Aciona o gravador de fundo (só salva na nuvem a cada 500ms, sem acumular timers)
+                    if (!deletedAuthSessions.has(sessionId) && !cache.isFlushing && !cache.flushTimer) {
+                        cache.flushTimer = setTimeout(() => {
+                            cache.flushTimer = null;
+                            flushToDB(sessionId);
+                        }, 500);
                     }
                 }
             }
